@@ -372,34 +372,28 @@ SignalStatus xcorr2(ArrayRef<f64> a, usize ra, usize ca, ArrayRef<f64> b, usize 
 
     const f64 cells_direct = as<f64>(ra) * as<f64>(ca) * as<f64>(rb) * as<f64>(cb);
     if (cells_direct > 8192.0 && cells_out >= 64) {
-        // 2-D FFT cross-correlation: pad A and flipped B to r_out x c_out, 2-D FFT, multiply, IFFT.
+        // 2-D RFFT cross-correlation: pad A and flipped B to r_out x c_out, 2-D RFFT, multiply, IRFFT.
         ArenaTemp scratch = keel::get_scratch(alloc);
-        Array<c64> fa(cells_out, c64(0.0, 0.0), scratch.allocator());
-        Array<c64> fb(cells_out, c64(0.0, 0.0), scratch.allocator());
+        Array<f64> pa(cells_out, 0.0, scratch.allocator());
+        Array<f64> pb(cells_out, 0.0, scratch.allocator());
         for (usize j = 0; j < ca; ++j) {
             for (usize i = 0; i < ra; ++i) {
-                fa[j * r_out + i] = c64(a[j * ra + i], 0.0);
+                pa[j * r_out + i] = a[j * ra + i];
             }
         }
         for (usize j = 0; j < cb; ++j) {
             for (usize i = 0; i < rb; ++i) {
-                fb[j * r_out + i] = c64(b[(cb - 1 - j) * rb + (rb - 1 - i)], 0.0);
+                pb[j * r_out + i] = b[(cb - 1 - j) * rb + (rb - 1 - i)];
             }
         }
-        const usize dims[2] = {r_out, c_out};
-        const keel::fft::FftBatchLayout col_layout =
-            keel::fft::FftBatchLayout::from_col_major(ArrayRef<usize>(dims, 2), 0);
-        const keel::fft::FftBatchLayout row_layout =
-            keel::fft::FftBatchLayout::from_col_major(ArrayRef<usize>(dims, 2), 1);
-        Array<c64> tmp(cells_out, c64(0.0, 0.0), scratch.allocator());
-        keel::fft::fft_batch(fa.as_ref(), tmp.as_mut_ref(), col_layout);
-        keel::fft::fft_batch(tmp.as_ref(), fa.as_mut_ref(), row_layout);
-        keel::fft::fft_batch(fb.as_ref(), tmp.as_mut_ref(), col_layout);
-        keel::fft::fft_batch(tmp.as_ref(), fb.as_mut_ref(), row_layout);
-        for (usize k = 0; k < cells_out; ++k) fa[k] *= fb[k];
-        keel::fft::ifft_batch(fa.as_ref(), tmp.as_mut_ref(), row_layout);
-        keel::fft::ifft_batch(tmp.as_ref(), fa.as_mut_ref(), col_layout);
-        for (usize k = 0; k < cells_out; ++k) out[k] = fa[k].real();
+        const usize half_cells =
+            keel::fft::rfft_2d_complex_count(r_out, c_out, keel::fft::FftStorageOrder::ColMajor);
+        Array<c64> fa(half_cells, c64(0.0, 0.0), scratch.allocator());
+        Array<c64> fb(half_cells, c64(0.0, 0.0), scratch.allocator());
+        keel::fft::rfft_2d(pa.as_ref(), fa.as_mut_ref(), r_out, c_out, keel::fft::FftStorageOrder::ColMajor);
+        keel::fft::rfft_2d(pb.as_ref(), fb.as_mut_ref(), r_out, c_out, keel::fft::FftStorageOrder::ColMajor);
+        for (usize k = 0; k < half_cells; ++k) fa[k] *= fb[k];
+        keel::fft::irfft_2d(fa.as_ref(), out.slice(0, cells_out), r_out, c_out, keel::fft::FftStorageOrder::ColMajor);
         return SignalStatus::kOk;
     }
 
