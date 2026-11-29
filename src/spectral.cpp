@@ -1,6 +1,7 @@
 #include "keel/signal.h"
 
 #include "keel/algo.h"
+#include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/fft.h"
 #include "keel/math.h"
@@ -9,14 +10,14 @@ namespace keel::signal {
 
 namespace {
 
-SignalStatus ar_spectrum(ArrayRef<f64> a, f64 sigma2, usize nfft, MutArrayRef<f64> pxx_out,
-                         MutArrayRef<f64> freq_out) noexcept {
+Error ar_spectrum(ArrayRef<f64> a, f64 sigma2, usize nfft, MutArrayRef<f64> pxx_out,
+                  MutArrayRef<f64> freq_out) noexcept {
     if (nfft < 2) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n_out = nfft / 2 + 1;
     if (pxx_out.size() < n_out || freq_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const bool is_odd = (nfft & usize{1}) != 0;
     const f64 inv_nfft = 1.0 / as<f64>(nfft);
@@ -34,7 +35,7 @@ SignalStatus ar_spectrum(ArrayRef<f64> a, f64 sigma2, usize nfft, MutArrayRef<f6
         pxx_out[k] = psd;
         freq_out[k] = w;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 struct CrossWelchAccum {
@@ -45,12 +46,12 @@ struct CrossWelchAccum {
     usize n_segments = 0;
 };
 
-SignalStatus cross_welch_impl(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window,
-                              usize noverlap, usize nfft, CrossWelchAccum& out, Allocator* alloc) {
+Error cross_welch_impl(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap,
+                       usize nfft, CrossWelchAccum& out, Allocator* scratch_alloc) {
     const usize nx = x.size();
     const usize win_len = window.size();
     if (nx != y.size() || win_len == 0 || noverlap >= win_len || nfft < win_len) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     f64 win_power = 0.0;
@@ -58,20 +59,20 @@ SignalStatus cross_welch_impl(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> wi
         win_power += window[i] * window[i];
     }
     if (!keel::is_finite(win_power) || !(win_power > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     const usize n_out = nfft / 2 + 1;
-    out.sxx = Array<f64>(n_out, 0.0, alloc);
-    out.syy = Array<f64>(n_out, 0.0, alloc);
-    out.sxy = Array<c64>(n_out, c64(0.0, 0.0), alloc);
+    out.sxx = Array<f64>(n_out, 0.0, scratch_alloc);
+    out.syy = Array<f64>(n_out, 0.0, scratch_alloc);
+    out.sxy = Array<c64>(n_out, c64(0.0, 0.0), scratch_alloc);
     out.win_power = win_power;
     out.n_segments = 0;
 
-    Array<f64> seg_x(nfft, 0.0, alloc);
-    Array<f64> seg_y(nfft, 0.0, alloc);
-    Array<c64> spec_x(n_out, c64(0.0, 0.0), alloc);
-    Array<c64> spec_y(n_out, c64(0.0, 0.0), alloc);
+    Array<f64> seg_x(nfft, 0.0, scratch_alloc);
+    Array<f64> seg_y(nfft, 0.0, scratch_alloc);
+    Array<c64> spec_x(n_out, c64(0.0, 0.0), scratch_alloc);
+    Array<c64> spec_y(n_out, c64(0.0, 0.0), scratch_alloc);
 
     const usize step = win_len - noverlap;
     for (usize start = 0; start + win_len <= nx; start += step) {
@@ -92,29 +93,31 @@ SignalStatus cross_welch_impl(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> wi
         }
         ++out.n_segments;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 template <typename SampleT>
-SignalStatus stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap, usize nfft,
-                       StftRange range, MutArrayRef<c64> s_colmajor, Allocator* alloc) {
+Error stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap, usize nfft,
+                StftRange range, MutMatRef<c64> s, Allocator* alloc) {
     const usize n = x.size();
     const usize m = window.size();
     if (m == 0 || m > n || noverlap >= m || nfft < m) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize hop = m - noverlap;
     const usize k_frames = (n - m) / hop + 1;
-    const bool is_one_sided = (range == StftRange::kOneSided);
-    const bool is_centered = (range == StftRange::kCentered);
+    const bool is_one_sided = (range == StftRange::OneSided);
+    const bool is_centered = (range == StftRange::Centered);
     const usize out_rows = is_one_sided ? (nfft / 2 + 1) : nfft;
-    if (s_colmajor.size() / k_frames < out_rows) {
-        return SignalStatus::kInvalidArgument;
+    if (s.rows() != out_rows || s.cols() < k_frames) {
+        return ErrorCode::InvalidArgument;
     }
 
     const usize c_shift = ((nfft % 2) == 0) ? (nfft / 2 + 1) : ((nfft + 1) / 2);
 
-    Array<c64> frame(nfft, c64(0.0, 0.0), alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> frame(nfft, c64(0.0, 0.0), scratch.allocator());
+    c64* s_ptr = s.data();
     for (usize k = 0; k < k_frames; ++k) {
         const usize start = k * hop;
         for (usize i = 0; i < m; ++i) {
@@ -130,36 +133,37 @@ SignalStatus stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap
         keel::fft::fft_1d_inplace(frame.as_mut_ref());
         if (is_centered) {
             for (usize r = 0; r < out_rows; ++r) {
-                s_colmajor[k * out_rows + r] = frame[(r + c_shift) % nfft];
+                s_ptr[k * out_rows + r] = frame[(r + c_shift) % nfft];
             }
         } else {
             for (usize r = 0; r < out_rows; ++r) {
-                s_colmajor[k * out_rows + r] = frame[r];
+                s_ptr[k * out_rows + r] = frame[r];
             }
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 } // namespace
 
-SignalStatus periodogram(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 fs,
-                         MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
+Error periodogram(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 fs,
+                  MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
     const usize n = x.size();
     if (n == 0 || nfft == 0 || !keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n_out = nfft / 2 + 1;
     if (pxx_out.size() < n_out || freq_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (!window.empty() && window.size() != n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
+    ArenaTemp scratch = keel::get_scratch(alloc);
     const bool use_win = !window.empty();
     const usize copy_n = keel::min(n, nfft);
-    Array<f64> buf(nfft, 0.0, alloc);
+    Array<f64> buf(nfft, 0.0, scratch.allocator());
     f64 win_power = 0.0;
     for (usize i = 0; i < n; ++i) {
         const f64 w = use_win ? window[i] : 1.0;
@@ -169,10 +173,10 @@ SignalStatus periodogram(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 
         }
     }
     if (!keel::is_finite(win_power) || !(win_power > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    Array<c64> spec(n_out, c64(0.0, 0.0), alloc);
+    Array<c64> spec(n_out, c64(0.0, 0.0), scratch.allocator());
     keel::fft::rfft_1d(buf.as_ref(), spec.as_mut_ref());
 
     const bool is_odd = (nfft & usize{1}) != 0;
@@ -186,26 +190,26 @@ SignalStatus periodogram(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 
         pxx_out[i] = mag2 * scale;
         freq_out[i] = df * as<f64>(i);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus periodogram_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, f64 fs,
-                             MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
-                             Allocator* alloc) {
+Error periodogram(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, f64 fs,
+                  MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
     const usize n = x.size();
     if (n == 0 || nfft == 0 || !keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (pxx_out.size() < nfft || freq_out.size() < nfft) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (!window.empty() && window.size() != n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
+    ArenaTemp scratch = keel::get_scratch(alloc);
     const bool use_win = !window.empty();
     const usize copy_n = keel::min(n, nfft);
-    Array<c64> buf(nfft, c64(0.0, 0.0), alloc);
+    Array<c64> buf(nfft, c64(0.0, 0.0), scratch.allocator());
     f64 win_power = 0.0;
     for (usize i = 0; i < n; ++i) {
         const f64 w = use_win ? window[i] : 1.0;
@@ -215,7 +219,7 @@ SignalStatus periodogram_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, 
         }
     }
     if (!keel::is_finite(win_power) || !(win_power > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     keel::fft::fft_1d_inplace(buf.as_mut_ref());
 
@@ -224,20 +228,20 @@ SignalStatus periodogram_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, 
         pxx_out[i] = keel::norm(buf[i]) * scale;
         freq_out[i] = fs * as<f64>(i) / as<f64>(nfft);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus pwelch(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft, f64 fs,
-                    MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
+Error pwelch(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft, f64 fs,
+             MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
     const usize nx = x.size();
     const usize win_len = window.size();
     if (nx == 0 || win_len == 0 || noverlap >= win_len || nfft < win_len ||
         !keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n_out = nfft / 2 + 1;
     if (pxx_out.size() < n_out || freq_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     f64 win_power = 0.0;
@@ -245,14 +249,15 @@ SignalStatus pwelch(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize
         win_power += window[i] * window[i];
     }
     if (!keel::is_finite(win_power) || !(win_power > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     for (usize i = 0; i < n_out; ++i) {
         pxx_out[i] = 0.0;
     }
-    Array<f64> seg(nfft, 0.0, alloc);
-    Array<c64> spec(n_out, c64(0.0, 0.0), alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> seg(nfft, 0.0, scratch.allocator());
+    Array<c64> spec(n_out, c64(0.0, 0.0), scratch.allocator());
 
     const bool is_odd = (nfft & usize{1}) != 0;
     const usize step = win_len - noverlap;
@@ -281,19 +286,19 @@ SignalStatus pwelch(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize
         pxx_out[i] *= scale;
         freq_out[i] = df * as<f64>(i);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus pwelch_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft, f64 fs,
-                        MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
+Error pwelch(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft, f64 fs,
+             MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
     const usize nx = x.size();
     const usize win_len = window.size();
     if (nx == 0 || win_len == 0 || noverlap >= win_len || nfft < win_len ||
         !keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (pxx_out.size() < nfft || freq_out.size() < nfft) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     f64 win_power = 0.0;
@@ -301,13 +306,14 @@ SignalStatus pwelch_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, u
         win_power += window[i] * window[i];
     }
     if (!keel::is_finite(win_power) || !(win_power > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     for (usize i = 0; i < nfft; ++i) {
         pxx_out[i] = 0.0;
     }
-    Array<c64> buf(nfft, c64(0.0, 0.0), alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> buf(nfft, c64(0.0, 0.0), scratch.allocator());
 
     const usize step = win_len - noverlap;
     usize n_segments = 0;
@@ -330,24 +336,21 @@ SignalStatus pwelch_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, u
         pxx_out[i] *= scale;
         freq_out[i] = fs * as<f64>(i) / as<f64>(nfft);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus cpsd(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap,
-                  usize nfft, f64 fs, MutArrayRef<c64> pxy_out, MutArrayRef<f64> freq_out,
-                  Allocator* alloc) {
+Error cpsd(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap, usize nfft,
+           f64 fs, MutArrayRef<c64> pxy_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
     if (!keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n_out = nfft / 2 + 1;
     if (pxy_out.size() < n_out || freq_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
+    ArenaTemp scratch = keel::get_scratch(alloc);
     CrossWelchAccum acc;
-    const SignalStatus st = cross_welch_impl(x, y, window, noverlap, nfft, acc, alloc);
-    if (st != SignalStatus::kOk) {
-        return st;
-    }
+    KEEL_TRY(cross_welch_impl(x, y, window, noverlap, nfft, acc, scratch.allocator()));
     const bool is_odd = (nfft & usize{1}) != 0;
     const f64 scale =
         (acc.n_segments > 0) ? (1.0 / (acc.win_power * fs * as<f64>(acc.n_segments))) : 0.0;
@@ -360,65 +363,61 @@ SignalStatus cpsd(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize 
         pxy_out[i] = s;
         freq_out[i] = df * as<f64>(i);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus mscohere(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap,
-                      usize nfft, f64 fs, MutArrayRef<f64> cxy_out, MutArrayRef<f64> freq_out,
-                      Allocator* alloc) {
+Error mscohere(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap, usize nfft,
+               f64 fs, MutArrayRef<f64> cxy_out, MutArrayRef<f64> freq_out, Allocator* alloc) {
     if (!keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n_out = nfft / 2 + 1;
     if (cxy_out.size() < n_out || freq_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
+    ArenaTemp scratch = keel::get_scratch(alloc);
     CrossWelchAccum acc;
-    const SignalStatus st = cross_welch_impl(x, y, window, noverlap, nfft, acc, alloc);
-    if (st != SignalStatus::kOk) {
-        return st;
-    }
+    KEEL_TRY(cross_welch_impl(x, y, window, noverlap, nfft, acc, scratch.allocator()));
     const f64 df = fs / as<f64>(nfft);
     for (usize i = 0; i < n_out; ++i) {
         const f64 denom = acc.sxx[i] * acc.syy[i];
         cxy_out[i] = (denom > 0.0) ? (keel::norm(acc.sxy[i]) / denom) : 0.0;
         freq_out[i] = df * as<f64>(i);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus tfestimate(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap,
-                        usize nfft, f64 fs, MutArrayRef<c64> txy_out, MutArrayRef<f64> freq_out,
-                        Allocator* alloc) {
+Error tfestimate(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap,
+                 usize nfft, f64 fs, MutArrayRef<c64> txy_out, MutArrayRef<f64> freq_out,
+                 Allocator* alloc) {
     if (!keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n_out = nfft / 2 + 1;
     if (txy_out.size() < n_out || freq_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
+    ArenaTemp scratch = keel::get_scratch(alloc);
     CrossWelchAccum acc;
-    const SignalStatus st = cross_welch_impl(x, y, window, noverlap, nfft, acc, alloc);
-    if (st != SignalStatus::kOk) {
-        return st;
-    }
+    KEEL_TRY(cross_welch_impl(x, y, window, noverlap, nfft, acc, scratch.allocator()));
     const f64 df = fs / as<f64>(nfft);
     for (usize i = 0; i < n_out; ++i) {
         const c64 syx = keel::conj(acc.sxy[i]);
         txy_out[i] = (acc.sxx[i] > 0.0) ? (syx / acc.sxx[i]) : c64(0.0, 0.0);
         freq_out[i] = df * as<f64>(i);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus pyulear(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> pxx_out,
-                     MutArrayRef<f64> freq_out, Allocator* alloc) {
+Error pyulear(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> pxx_out,
+              MutArrayRef<f64> freq_out, Allocator* alloc) {
     const usize n = x.size();
     if (order < 1 || order >= n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    Array<f64> r(order + 1, 0.0, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> r(order + 1, 0.0, scratch.allocator());
     for (usize k = 0; k <= order; ++k) {
         f64 s = 0.0;
         for (usize i = 0; i + k < n; ++i) {
@@ -427,8 +426,8 @@ SignalStatus pyulear(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> 
         r[k] = s / as<f64>(n);
     }
 
-    Array<f64> a(order, 0.0, alloc);
-    Array<f64> a_prev(order, 0.0, alloc);
+    Array<f64> a(order, 0.0, scratch.allocator());
+    Array<f64> a_prev(order, 0.0, scratch.allocator());
     f64 sigma2 = r[0];
     const f64 k1 = (r[0] != 0.0) ? (-r[1] / r[0]) : 0.0;
     a[0] = k1;
@@ -451,17 +450,18 @@ SignalStatus pyulear(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> 
     return ar_spectrum(a.as_ref(), sigma2, nfft, pxx_out, freq_out);
 }
 
-SignalStatus pburg(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> pxx_out,
-                   MutArrayRef<f64> freq_out, Allocator* alloc) {
+Error pburg(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> pxx_out,
+            MutArrayRef<f64> freq_out, Allocator* alloc) {
     const usize n = x.size();
     if (order < 1 || order >= n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    Array<f64> f = Array<f64>::from(x, alloc);
-    Array<f64> b = Array<f64>::from(x, alloc);
-    Array<f64> a(order, 0.0, alloc);
-    Array<f64> a_prev(order, 0.0, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> f = Array<f64>::from(x, scratch.allocator());
+    Array<f64> b = Array<f64>::from(x, scratch.allocator());
+    Array<f64> a(order, 0.0, scratch.allocator());
+    Array<f64> a_prev(order, 0.0, scratch.allocator());
 
     f64 sigma2 = 0.0;
     for (usize i = 0; i < n; ++i) {
@@ -497,24 +497,26 @@ SignalStatus pburg(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> px
     return ar_spectrum(a.as_ref(), sigma2, nfft, pxx_out, freq_out);
 }
 
-SignalStatus spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
-                         MutArrayRef<c64> s_colmajor, MutArrayRef<f64> freq_out,
-                         MutArrayRef<f64> time_out, Allocator* alloc) {
+Error spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
+                  MutMatRef<c64> s, MutArrayRef<f64> freq_out, MutArrayRef<f64> time_out,
+                  Allocator* alloc) {
     const usize nx = x.size();
     const usize win_len = window.size();
     if (win_len == 0 || win_len > nx || noverlap >= win_len || nfft < win_len) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize step = win_len - noverlap;
     const usize n_seg = (nx - win_len) / step + 1;
     const usize n_freqs = nfft / 2 + 1;
-    if (s_colmajor.size() / n_seg < n_freqs || freq_out.size() < n_freqs ||
+    if (s.rows() != n_freqs || s.cols() < n_seg || freq_out.size() < n_freqs ||
         time_out.size() < n_seg) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    Array<f64> seg_buf(nfft, 0.0, alloc);
-    Array<c64> spec(n_freqs, c64(0.0, 0.0), alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> seg_buf(nfft, 0.0, scratch.allocator());
+    Array<c64> spec(n_freqs, c64(0.0, 0.0), scratch.allocator());
+    c64* s_ptr = s.data();
     for (usize seg = 0; seg < n_seg; ++seg) {
         const usize start = seg * step;
         for (usize i = 0; i < win_len; ++i) {
@@ -525,7 +527,7 @@ SignalStatus spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, 
         }
         keel::fft::rfft_1d(seg_buf.as_ref(), spec.as_mut_ref());
         for (usize i = 0; i < n_freqs; ++i) {
-            s_colmajor[seg * n_freqs + i] = spec[i];
+            s_ptr[seg * n_freqs + i] = spec[i];
         }
         time_out[seg] = as<f64>(start + win_len / 2);
     }
@@ -533,41 +535,39 @@ SignalStatus spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, 
     for (usize i = 0; i < n_freqs; ++i) {
         freq_out[i] = dw * as<f64>(i);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus stft(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
-                  StftRange range, MutArrayRef<c64> s_colmajor, Allocator* alloc) {
-    return stft_impl(x, window, noverlap, nfft, range, s_colmajor, alloc);
+Error stft(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
+           MutMatRef<c64> s, Allocator* alloc) {
+    return stft_impl(x, window, noverlap, nfft, range, s, alloc);
 }
 
-SignalStatus stft_c64(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
-                      StftRange range, MutArrayRef<c64> s_colmajor, Allocator* alloc) {
-    return stft_impl(x, window, noverlap, nfft, range, s_colmajor, alloc);
+Error stft(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
+           MutMatRef<c64> s, Allocator* alloc) {
+    return stft_impl(x, window, noverlap, nfft, range, s, alloc);
 }
 
-SignalStatus istft(ArrayRef<c64> s_colmajor, usize in_rows, usize n_frames, ArrayRef<f64> window,
-                   usize noverlap, usize nfft, StftRange range, MutArrayRef<f64> x_out,
-                   Allocator* alloc) {
+Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
+            MutArrayRef<f64> x_out, Allocator* alloc) {
     const usize m = window.size();
-    if (m == 0 || noverlap >= m || nfft < m || n_frames == 0 || in_rows == 0) {
-        return SignalStatus::kInvalidArgument;
+    if (m == 0 || noverlap >= m || nfft < m || s.empty()) {
+        return ErrorCode::InvalidArgument;
     }
-    const bool is_one_sided = (range == StftRange::kOneSided);
-    const bool is_centered = (range == StftRange::kCentered);
+    const usize in_rows = s.rows();
+    const usize n_frames = s.cols();
+    const bool is_one_sided = (range == StftRange::OneSided);
+    const bool is_centered = (range == StftRange::Centered);
     if (!is_one_sided && in_rows != nfft) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (is_one_sided && in_rows != nfft / 2 + 1) {
-        return SignalStatus::kInvalidArgument;
-    }
-    if (s_colmajor.size() / n_frames < in_rows) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize hop = m - noverlap;
     const usize n_out = (n_frames - 1) * hop + m;
     if (x_out.size() < n_out) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     const usize inv_c_shift = nfft - (((nfft % 2) == 0) ? (nfft / 2 + 1) : ((nfft + 1) / 2));
@@ -575,24 +575,26 @@ SignalStatus istft(ArrayRef<c64> s_colmajor, usize in_rows, usize n_frames, Arra
     for (usize i = 0; i < n_out; ++i) {
         x_out[i] = 0.0;
     }
-    Array<f64> wnorm(n_out, 0.0, alloc);
-    Array<c64> fcol(nfft, c64(0.0, 0.0), alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> wnorm(n_out, 0.0, scratch.allocator());
+    Array<c64> fcol(nfft, c64(0.0, 0.0), scratch.allocator());
+    const c64* s_ptr = s.data();
 
     for (usize k = 0; k < n_frames; ++k) {
         if (is_one_sided) {
             for (usize r = 0; r < in_rows; ++r) {
-                fcol[r] = s_colmajor[k * in_rows + r];
+                fcol[r] = s_ptr[k * in_rows + r];
             }
             for (usize r = 1; r < nfft - in_rows + 1; ++r) {
                 fcol[nfft - r] = keel::conj(fcol[r]);
             }
         } else if (is_centered) {
             for (usize r = 0; r < nfft; ++r) {
-                fcol[r] = s_colmajor[k * in_rows + ((r + inv_c_shift) % nfft)];
+                fcol[r] = s_ptr[k * in_rows + ((r + inv_c_shift) % nfft)];
             }
         } else {
             for (usize r = 0; r < nfft; ++r) {
-                fcol[r] = s_colmajor[k * in_rows + r];
+                fcol[r] = s_ptr[k * in_rows + r];
             }
         }
         keel::fft::ifft_1d_inplace(fcol.as_mut_ref());
@@ -608,21 +610,21 @@ SignalStatus istft(ArrayRef<c64> s_colmajor, usize in_rows, usize n_frames, Arra
             x_out[i] /= wnorm[i];
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus iscola(ArrayRef<f64> window, usize noverlap, bool wola, ColaResult& out,
-                    Allocator* alloc) {
+Result<ColaResult> iscola(ArrayRef<f64> window, usize noverlap, bool wola, Allocator* alloc) {
     const usize m = window.size();
     if (m == 0 || noverlap >= m) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize hop = m - noverlap;
     const usize n_ovw = (m + hop - 1) / hop;
     const usize k_frames = n_ovw + 2;
     const usize l_tot = (k_frames - 1) * hop + m;
 
-    Array<f64> s(l_tot, 0.0, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> s(l_tot, 0.0, scratch.allocator());
     for (usize k = 0; k < k_frames; ++k) {
         for (usize i = 0; i < m; ++i) {
             const f64 wi = window[i];
@@ -631,15 +633,14 @@ SignalStatus iscola(ArrayRef<f64> window, usize noverlap, bool wola, ColaResult&
     }
 
     const usize stable_start = (n_ovw - 1) * hop;
-    Array<f64> sorted(hop, 0.0, alloc);
+    Array<f64> sorted(hop, 0.0, scratch.allocator());
     for (usize i = 0; i < hop; ++i) {
         sorted[i] = s[stable_start + i];
     }
     keel::sort(sorted);
 
-    const f64 median = ((hop % 2) == 0)
-                           ? (0.5 * (sorted[hop / 2 - 1] + sorted[hop / 2]))
-                           : sorted[hop / 2];
+    const f64 median =
+        ((hop % 2) == 0) ? (0.5 * (sorted[hop / 2 - 1] + sorted[hop / 2])) : sorted[hop / 2];
 
     f64 max_dev = 0.0;
     for (usize i = 0; i < hop; ++i) {
@@ -648,10 +649,7 @@ SignalStatus iscola(ArrayRef<f64> window, usize noverlap, bool wola, ColaResult&
 
     const f64 eps = Limits<f64>::kEpsilon;
     const f64 tol = (keel::abs(median) > 0.0) ? (keel::abs(median) * eps) : eps;
-    out.is_cola = (max_dev <= tol);
-    out.median = median;
-    out.max_dev = max_dev;
-    return SignalStatus::kOk;
+    return ColaResult{max_dev <= tol, median, max_dev};
 }
 
 } // namespace keel::signal

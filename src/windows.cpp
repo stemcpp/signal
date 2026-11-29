@@ -24,7 +24,6 @@ namespace {
         }
         return keel::exp(-ax) * sum;
     }
-    // Asymptotic expansion: exp(-x) * I_0(x) ~ (1 / sqrt(2*pi*x)) * sum_k ((2k-1)!!)^2 / (k! (8x)^k)
     f64 sum = 1.0;
     f64 term = 1.0;
     const f64 inv8x = 1.0 / (8.0 * ax);
@@ -127,7 +126,7 @@ void triang(MutArrayRef<f64> out) noexcept {
     }
 }
 
-void kaiser(MutArrayRef<f64> out, f64 beta) noexcept {
+void kaiser(f64 beta, MutArrayRef<f64> out) noexcept {
     const usize n = out.size();
     if (n == 0) return;
     if (!keel::is_finite(beta)) {
@@ -150,7 +149,7 @@ void kaiser(MutArrayRef<f64> out, f64 beta) noexcept {
     }
 }
 
-void tukeywin(MutArrayRef<f64> out, f64 r) noexcept {
+void tukeywin(f64 r, MutArrayRef<f64> out) noexcept {
     const usize n = out.size();
     if (n == 0) return;
     if (keel::is_nan(r)) {
@@ -293,37 +292,37 @@ void barthannwin(MutArrayRef<f64> out) noexcept {
     }
 }
 
-SignalStatus gausswin(MutArrayRef<f64> out, f64 alpha) noexcept {
+Error gausswin(f64 alpha, MutArrayRef<f64> out) noexcept {
     if (!keel::is_finite(alpha) || !(alpha > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n = out.size();
     if (n == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     if (n == 1) {
         out[0] = 1.0;
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     const f64 half = as<f64>(n - 1) * 0.5;
     for (usize i = 0; i < n; ++i) {
         const f64 v = (as<f64>(i) - half) / half;
         out[i] = keel::exp(-0.5 * (alpha * v) * (alpha * v));
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus chebwin(MutArrayRef<f64> out, f64 at_db, Allocator* alloc) {
+Error chebwin(f64 at_db, MutArrayRef<f64> out, Allocator* alloc) {
     if (!keel::is_finite(at_db) || !(at_db > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n = out.size();
     if (n == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     if (n == 1) {
         out[0] = 1.0;
-        return SignalStatus::kOk;
+        return Error::ok();
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -370,16 +369,16 @@ SignalStatus chebwin(MutArrayRef<f64> out, f64 at_db, Allocator* alloc) {
             out[i] *= inv;
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus taylorwin(MutArrayRef<f64> out, i32 nbar, f64 sll_db, Allocator* alloc) {
+Error taylorwin(i32 nbar, f64 sll_db, MutArrayRef<f64> out, Allocator* alloc) {
     if (!keel::is_finite(sll_db) || !(sll_db < 0.0) || nbar < 2) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n = out.size();
     if (n == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -413,26 +412,24 @@ SignalStatus taylorwin(MutArrayRef<f64> out, i32 nbar, f64 sll_db, Allocator* al
         const f64 xn = as<f64>(i) - nm1 * 0.5;
         f64 w = 1.0;
         for (i32 m = 1; m < nbar; ++m) {
-            w += 2.0 * fm[as<usize>(m - 1)] *
-                 keel::cos(kTau * as<f64>(m) * xn / n_f);
+            w += 2.0 * fm[as<usize>(m - 1)] * keel::cos(kTau * as<f64>(m) * xn / n_f);
         }
         out[i] = w;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus dpss(usize n, f64 nw, MutArrayRef<f64> tapers_col_major, MutArrayRef<f64> ratios,
-                  Allocator* alloc) {
+Error dpss(usize n, f64 nw, MutMatRef<f64> tapers, MutArrayRef<f64> ratios, Allocator* alloc) {
     if (!keel::is_finite(nw) || !(nw > 0.0) || (n > 1 && nw >= 0.5 * as<f64>(n))) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     usize k = ratios.size();
     if (n == 0 || k == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     if (k > n) k = n;
-    if (tapers_col_major.size() / k < n) {
-        return SignalStatus::kInvalidArgument;
+    if (tapers.rows() != n || tapers.cols() < k) {
+        return ErrorCode::InvalidArgument;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -454,7 +451,6 @@ SignalStatus dpss(usize n, f64 nw, MutArrayRef<f64> tapers_col_major, MutArrayRe
         z[i + i * n] = 1.0;
     }
 
-    // Symmetric tridiagonal implicit QL with Wilkinson shift (tql2).
     constexpr f64 eps = 2.2204460492503131e-16;
     for (usize l = 0; l < n; ++l) {
         for (i32 iter = 0; iter < 100; ++iter) {
@@ -526,7 +522,7 @@ SignalStatus dpss(usize n, f64 nw, MutArrayRef<f64> tapers_col_major, MutArrayRe
             }
         }
         const f64 sign = (pol < 0.0) ? -1.0 : 1.0;
-        MutArrayRef<f64> dst_col = tapers_col_major.slice(j * n, n);
+        f64* dst_col = tapers.data() + j * n;
         for (usize idx = 0; idx < n; ++idx) {
             dst_col[idx] = sign * col[idx];
         }
@@ -541,7 +537,7 @@ SignalStatus dpss(usize n, f64 nw, MutArrayRef<f64> tapers_col_major, MutArrayRe
         ratios[j] = keel::clamp(lam, 0.0, 1.0);
     }
 
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 } // namespace keel::signal

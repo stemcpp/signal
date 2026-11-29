@@ -17,16 +17,12 @@ inline bool is_real_root(c64 r) noexcept {
     return keel::abs(r.imag()) <= kImagThresh;
 }
 
-// Partition a root set into clean conjugate pairs (forced exact conjugates) and real roots,
-// using minimum-distance greedy matching so perturbed multiple roots (e.g. 4-fold/8-fold
-// Butterworth zeros at z = -1) always pair cleanly without threshold straddling.
 bool canonicalize_roots(ArrayRef<c64> in, Array<c64>& out, Allocator* alloc) {
     const usize n = in.size();
     Array<u8> used(n, u8{0}, alloc);
     out = Array<c64>(alloc);
     out.reserve(n);
 
-    // 1. Collect genuinely real roots first.
     for (usize i = 0; i < n; ++i) {
         if (is_real_root(in[i])) {
             used[i] = 1;
@@ -34,7 +30,6 @@ bool canonicalize_roots(ArrayRef<c64> in, Array<c64>& out, Allocator* alloc) {
         }
     }
 
-    // 2. Greedily pair remaining complex roots in ascending order of |in[j] - conj(in[i])|.
     for (;;) {
         usize best_i = n;
         usize best_j = n;
@@ -70,7 +65,6 @@ bool canonicalize_roots(ArrayRef<c64> in, Array<c64>& out, Allocator* alloc) {
         }
     }
 
-    // 3. Any remaining unpaired root must have tiny imaginary part (perturbed real root).
     for (usize i = 0; i < n; ++i) {
         if (used[i] != 0) continue;
         const f64 scale = keel::max(1.0, keel::abs(in[i]));
@@ -239,17 +233,17 @@ void append_section_roots(const f64* coeffs, usize n, Array<c64>& out, Allocator
 
 } // namespace
 
-SignalStatus zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
-                    bool surplus_at_origin, SosResult& out, Allocator* alloc) {
+Result<SosResult> zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
+                         bool surplus_at_origin, Allocator* alloc) {
     if (poles_in.empty()) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> zeros(scratch.allocator());
     Array<c64> poles(scratch.allocator());
     if (!canonicalize_roots(zeros_in, zeros, scratch.allocator()) ||
         !canonicalize_roots(poles_in, poles, scratch.allocator())) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     const usize num_sec = (poles.size() + 1) / 2;
@@ -262,7 +256,7 @@ SignalStatus zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
     for (usize s = 0; s < num_sec; ++s) {
         RootPair pole_pair;
         if (!pop_pole_pair(poles, pole_pair)) {
-            return SignalStatus::kInvalidArgument;
+            return ErrorCode::InvalidArgument;
         }
         const QuadCoeffs pol_q = pair_to_quad(pole_pair);
         a1s[s] = pol_q.b1;
@@ -271,7 +265,7 @@ SignalStatus zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
         if (!zeros.empty()) {
             RootPair zero_pair;
             if (!pop_closest_zero_pair(zeros, pair_centroid(pole_pair), zero_pair)) {
-                return SignalStatus::kInvalidArgument;
+                return ErrorCode::InvalidArgument;
             }
             const QuadCoeffs zer_q = pair_to_quad(zero_pair);
             b1s[s] = zer_q.b1;
@@ -284,13 +278,11 @@ SignalStatus zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
         }
     }
     if (!zeros.empty()) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    out.sos_col_major = Array<f64>(num_sec * 6, 0.0, alloc);
-    out.num_sections = num_sec;
-    out.gain = gain;
-    f64* p = out.sos_col_major.data();
+    SosResult out{Array<f64>(num_sec * 6, 0.0, alloc), num_sec, gain};
+    f64* p = out.sos.data();
     for (usize r = 0; r < num_sec; ++r) {
         if (no_zeros[r] != 0 && surplus_at_origin) {
             p[0 * num_sec + r] = 0.0;
@@ -305,15 +297,12 @@ SignalStatus zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
         p[4 * num_sec + r] = a1s[r];
         p[5 * num_sec + r] = a2s[r];
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, SosResult& out, Allocator* alloc) {
-    if (a.empty() || a[0] == c64(0.0, 0.0)) {
-        return SignalStatus::kZeroLeadingCoeff;
-    }
-    if (b.empty()) {
-        return SignalStatus::kInvalidArgument;
+Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
+    if (a.empty() || a[0] == c64(0.0, 0.0) || b.empty()) {
+        return ErrorCode::InvalidArgument;
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     c64 b_lead(0.0, 0.0);
@@ -326,15 +315,12 @@ SignalStatus tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, SosResult& out, Allocator*
     const f64 gain = (b_lead / a[0]).real();
     const Array<c64> zeros = keel::poly::roots(b, scratch.allocator());
     const Array<c64> poles = keel::poly::roots(a, scratch.allocator());
-    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, out, alloc);
+    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
 }
 
-SignalStatus tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, SosResult& out, Allocator* alloc) {
-    if (a.empty() || a[0] == 0.0) {
-        return SignalStatus::kZeroLeadingCoeff;
-    }
-    if (b.empty()) {
-        return SignalStatus::kInvalidArgument;
+Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
+    if (a.empty() || a[0] == 0.0 || b.empty()) {
+        return ErrorCode::InvalidArgument;
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     f64 b_lead = 0.0;
@@ -347,51 +333,46 @@ SignalStatus tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, SosResult& out, Allocator*
     const f64 gain = b_lead / a[0];
     const Array<c64> zeros = keel::poly::roots(b, scratch.allocator());
     const Array<c64> poles = keel::poly::roots(a, scratch.allocator());
-    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, out, alloc);
+    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
 }
 
-SignalStatus sos2tf(ArrayRef<f64> sos_col_major, usize num_sections, f64 gain, TfResult& out,
-                    Allocator* alloc) {
-    if (num_sections == 0 || sos_col_major.size() / 6 < num_sections) {
-        return SignalStatus::kInvalidArgument;
+Result<TfResult> sos2tf(MatRef<f64> sos, f64 gain, Allocator* alloc) {
+    if (sos.empty() || sos.cols() != 6) {
+        return ErrorCode::InvalidArgument;
     }
+    const usize num_sections = sos.rows();
+    const f64* sos_ptr = sos.data();
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> b(1, 1.0, scratch.allocator());
     Array<f64> a(1, 1.0, scratch.allocator());
     for (usize i = 0; i < num_sections; ++i) {
-        const f64 bs[3] = {sos_col_major[0 * num_sections + i],
-                           sos_col_major[1 * num_sections + i],
-                           sos_col_major[2 * num_sections + i]};
-        const f64 as_sec[3] = {sos_col_major[3 * num_sections + i],
-                               sos_col_major[4 * num_sections + i],
-                               sos_col_major[5 * num_sections + i]};
+        const f64 bs[3] = {sos_ptr[0 * num_sections + i], sos_ptr[1 * num_sections + i],
+                           sos_ptr[2 * num_sections + i]};
+        const f64 as_sec[3] = {sos_ptr[3 * num_sections + i], sos_ptr[4 * num_sections + i],
+                               sos_ptr[5 * num_sections + i]};
         b = keel::poly::mul(b.as_ref(), ArrayRef<f64>(bs, 3), scratch.allocator());
         a = keel::poly::mul(a.as_ref(), ArrayRef<f64>(as_sec, 3), scratch.allocator());
     }
     if (gain != 1.0) {
         for (usize i = 0; i < b.size(); ++i) b[i] *= gain;
     }
-    out.b = Array<f64>(b.as_ref(), alloc);
-    out.a = Array<f64>(a.as_ref(), alloc);
-    return SignalStatus::kOk;
+    return TfResult{Array<f64>(b.as_ref(), alloc), Array<f64>(a.as_ref(), alloc)};
 }
 
-SignalStatus sos2zp(ArrayRef<f64> sos_col_major, usize num_sections, f64 gain, ZpkResult& out,
-                    Allocator* alloc) {
-    if (num_sections == 0 || sos_col_major.size() / 6 < num_sections) {
-        return SignalStatus::kInvalidArgument;
+Result<ZpkResult> sos2zp(MatRef<f64> sos, f64 gain, Allocator* alloc) {
+    if (sos.empty() || sos.cols() != 6) {
+        return ErrorCode::InvalidArgument;
     }
+    const usize num_sections = sos.rows();
+    const f64* sos_ptr = sos.data();
     ArenaTemp scratch = keel::get_scratch(alloc);
-    out.z = Array<c64>(alloc);
-    out.p = Array<c64>(alloc);
+    ZpkResult out{Array<c64>(alloc), Array<c64>(alloc), gain};
     f64 total_gain = gain;
     for (usize i = 0; i < num_sections; ++i) {
-        const f64 b_arr[3] = {sos_col_major[0 * num_sections + i],
-                              sos_col_major[1 * num_sections + i],
-                              sos_col_major[2 * num_sections + i]};
-        const f64 a_arr[3] = {sos_col_major[3 * num_sections + i],
-                              sos_col_major[4 * num_sections + i],
-                              sos_col_major[5 * num_sections + i]};
+        const f64 b_arr[3] = {sos_ptr[0 * num_sections + i], sos_ptr[1 * num_sections + i],
+                              sos_ptr[2 * num_sections + i]};
+        const f64 a_arr[3] = {sos_ptr[3 * num_sections + i], sos_ptr[4 * num_sections + i],
+                              sos_ptr[5 * num_sections + i]};
         append_section_roots(b_arr, 3, out.z, scratch.allocator());
         append_section_roots(a_arr, 3, out.p, scratch.allocator());
         if (keel::abs(a_arr[0]) > 1e-15) {
@@ -399,15 +380,14 @@ SignalStatus sos2zp(ArrayRef<f64> sos_col_major, usize num_sections, f64 gain, Z
         }
     }
     out.k = total_gain;
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, StateSpaceResult& out, Allocator* alloc) {
+Result<StateSpaceResult> tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     const usize na = a.size();
-    if (na == 0) return SignalStatus::kInvalidArgument;
+    if (na < 2) return ErrorCode::InvalidArgument;
     const f64 a0 = a[0];
-    if (keel::abs(a0) < 1e-15) return SignalStatus::kZeroLeadingCoeff;
-    if (na < 2) return SignalStatus::kInvalidArgument;
+    if (keel::abs(a0) < 1e-15) return ErrorCode::InvalidArgument;
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> ah(na, scratch.allocator());
@@ -424,39 +404,42 @@ SignalStatus tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, StateSpaceResult& out, Allo
     const usize order = na - 1;
     const f64 d_val = bh[0];
 
-    out.order = order;
-    out.d = d_val;
-    out.a_col_major = Array<f64>(order * order, 0.0, alloc);
+    StateSpaceResult out{
+        Array<f64>(order * order, 0.0, alloc),
+        Array<f64>(order, 0.0, alloc),
+        Array<f64>(order, 0.0, alloc),
+        d_val,
+        order,
+    };
     for (usize j = 0; j < order; ++j) {
-        out.a_col_major[0 + j * order] = -ah[j + 1];
+        out.a[0 + j * order] = -ah[j + 1];
     }
     for (usize i = 0; i + 1 < order; ++i) {
-        out.a_col_major[(i + 1) + i * order] = 1.0;
+        out.a[(i + 1) + i * order] = 1.0;
     }
 
-    out.b = Array<f64>(order, 0.0, alloc);
     out.b[0] = 1.0;
-
-    out.c = Array<f64>(order, 0.0, alloc);
     for (usize j = 0; j < order; ++j) {
         out.c[j] = bh[j + 1] - ah[j + 1] * d_val;
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus ss2tf(ArrayRef<f64> a_col_major, usize order, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
-                   TfResult& out, Allocator* alloc) {
-    if ((order > 0 && a_col_major.size() / order < order) || b.size() < order || c.size() < order) {
-        return SignalStatus::kInvalidArgument;
+Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d, Allocator* alloc) {
+    if (a.empty()) {
+        return TfResult{Array<f64>(1, d, alloc), Array<f64>(1, 1.0, alloc)};
     }
-    if (order == 0) {
-        out.b = Array<f64>(1, d, alloc);
-        out.a = Array<f64>(1, 1.0, alloc);
-        return SignalStatus::kOk;
+    if (a.rows() != a.cols()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize order = a.rows();
+    if (b.size() < order || c.size() < order) {
+        return ErrorCode::InvalidArgument;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    auto mat_mul = [order](ArrayRef<f64> x, ArrayRef<f64> y, Array<f64>& res) noexcept {
+    const f64* a_ptr = a.data();
+    auto mat_mul = [order](const f64* x, ArrayRef<f64> y, Array<f64>& res) noexcept {
         for (usize i = 0; i < order * order; ++i) res[i] = 0.0;
         for (usize i = 0; i < order; ++i) {
             for (usize j = 0; j < order; ++j) {
@@ -492,7 +475,7 @@ SignalStatus ss2tf(ArrayRef<f64> a_col_major, usize order, ArrayRef<f64> b, Arra
     cmb[0] = dot_cmb(m_mat.as_ref());
 
     for (usize k = 1; k <= order; ++k) {
-        mat_mul(a_col_major, m_mat.as_ref(), am_mat);
+        mat_mul(a_ptr, m_mat.as_ref(), am_mat);
         f64 trace = 0.0;
         for (usize i = 0; i < order; ++i) trace += am_mat[i * order + i];
         const f64 ck = -trace / as<f64>(k);
@@ -508,13 +491,12 @@ SignalStatus ss2tf(ArrayRef<f64> a_col_major, usize order, ArrayRef<f64> b, Arra
         b_coeffs[order - 1 - k] = d * a_coeffs[order - 1 - k] + cmb[k];
     }
 
-    out.a = Array<f64>(order + 1, alloc);
-    out.b = Array<f64>(order + 1, alloc);
+    TfResult out{Array<f64>(order + 1, alloc), Array<f64>(order + 1, alloc)};
     for (usize i = 0; i <= order; ++i) {
         out.a[i] = a_coeffs[order - i];
         out.b[i] = b_coeffs[order - i];
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
 } // namespace keel::signal

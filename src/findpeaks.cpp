@@ -1,6 +1,7 @@
 #include "keel/signal.h"
 
 #include "keel/algo.h"
+#include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
 
@@ -36,11 +37,9 @@ f64 peak_width(ArrayRef<f64> x, usize pi, f64 h, f64 prom, usize lb, usize rb,
                ArrayRef<f64> locs, PeakWidthRef width_ref) noexcept {
     const usize n = x.size();
     const bool has_locs = !locs.empty();
-    auto pos = [&](usize i) noexcept -> f64 {
-        return has_locs ? locs[i] : as<f64>(i + 1);
-    };
+    auto pos = [&](usize i) noexcept -> f64 { return has_locs ? locs[i] : as<f64>(i); };
 
-    if (width_ref == PeakWidthRef::kHalfHeight) {
+    if (width_ref == PeakWidthRef::HalfHeight) {
         const f64 ref = 0.5 * h;
         f64 lcross = pos(pi);
         {
@@ -113,22 +112,27 @@ f64 peak_width(ArrayRef<f64> x, usize pi, f64 h, f64 prom, usize lb, usize rb,
 
 } // namespace
 
-SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptions& opts,
-                       PeakResult& out, Allocator* alloc) {
+Result<PeakResult> findpeaks(ArrayRef<f64> x, const PeakOptions& opts, Allocator* alloc) {
+    return findpeaks(x, {}, opts, alloc);
+}
+
+Result<PeakResult> findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptions& opts,
+                             Allocator* alloc) {
     const usize n = x.size();
     if (!locations.empty() && locations.size() < n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (keel::is_nan(opts.min_height) || keel::is_nan(opts.threshold) ||
         (opts.use_min_prom && keel::is_nan(opts.min_prom)) ||
         (opts.use_min_dist && keel::is_nan(opts.min_dist)) ||
         (opts.use_width_filter && (keel::is_nan(opts.min_width) || keel::is_nan(opts.max_width)))) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    Array<f64> val(alloc);
-    Array<f64> loc(alloc);
-    Array<usize> sidx(alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> val(scratch.allocator());
+    Array<f64> loc(scratch.allocator());
+    Array<usize> sidx(scratch.allocator());
 
     if (n >= 3) {
         for (usize i = 1; i + 1 < n; ++i) {
@@ -147,14 +151,14 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
                 continue;
             }
             val.push_back(v);
-            loc.push_back(locations.empty() ? as<f64>(i + 1) : locations[i]);
+            loc.push_back(locations.empty() ? as<f64>(i) : locations[i]);
             sidx.push_back(i);
         }
     }
 
     const usize m = val.size();
-    Array<f64> prom(m, 0.0, alloc);
-    Array<f64> wid(m, 0.0, alloc);
+    Array<f64> prom(m, 0.0, scratch.allocator());
+    Array<f64> wid(m, 0.0, scratch.allocator());
     for (usize k = 0; k < m; ++k) {
         usize lb = 0;
         usize rb = 0;
@@ -162,7 +166,7 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
         wid[k] = peak_width(x, sidx[k], val[k], prom[k], lb, rb, locations, opts.width_ref);
     }
 
-    Array<u8> keep(m, u8{1}, alloc);
+    Array<u8> keep(m, u8{1}, scratch.allocator());
     if (opts.use_min_prom) {
         for (usize k = 0; k < m; ++k) {
             if (!(prom[k] >= opts.min_prom)) {
@@ -179,7 +183,7 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
     }
 
     if (opts.use_min_dist && opts.min_dist > 0.0 && m > 1) {
-        Array<usize> order(m, usize{0}, alloc);
+        Array<usize> order(m, usize{0}, scratch.allocator());
         for (usize k = 0; k < m; ++k) {
             order[k] = k;
         }
@@ -200,7 +204,7 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
         }
     }
 
-    Array<usize> surv(alloc);
+    Array<usize> surv(scratch.allocator());
     surv.reserve(m);
     for (usize k = 0; k < m; ++k) {
         if (keep[k] != 0) {
@@ -208,13 +212,13 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
         }
     }
 
-    if (opts.sort_mode == PeakSort::kAscend) {
+    if (opts.sort_mode == PeakSort::Ascend) {
         keel::sort(surv, [&](usize a, usize b) noexcept {
             if (val[a] != val[b]) return val[a] < val[b];
             if (loc[a] != loc[b]) return loc[a] < loc[b];
             return a < b;
         });
-    } else if (opts.sort_mode == PeakSort::kDescend) {
+    } else if (opts.sort_mode == PeakSort::Descend) {
         keel::sort(surv, [&](usize a, usize b) noexcept {
             if (val[a] != val[b]) return val[a] > val[b];
             if (loc[a] != loc[b]) return loc[a] < loc[b];
@@ -227,10 +231,12 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
         keep_n = as<usize>(opts.max_peaks);
     }
 
-    out.values = Array<f64>(keep_n, 0.0, alloc);
-    out.locations = Array<f64>(keep_n, 0.0, alloc);
-    out.widths = Array<f64>(keep_n, 0.0, alloc);
-    out.prominences = Array<f64>(keep_n, 0.0, alloc);
+    PeakResult out{
+        Array<f64>(keep_n, 0.0, alloc),
+        Array<f64>(keep_n, 0.0, alloc),
+        Array<f64>(keep_n, 0.0, alloc),
+        Array<f64>(keep_n, 0.0, alloc),
+    };
     for (usize k = 0; k < keep_n; ++k) {
         const usize s = surv[k];
         out.values[k] = val[s];
@@ -238,7 +244,7 @@ SignalStatus findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const PeakOptio
         out.widths[k] = wid[s];
         out.prominences[k] = prom[s];
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
 } // namespace keel::signal

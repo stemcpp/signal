@@ -22,7 +22,7 @@ inline f64 crossing_idx(ArrayRef<f64> x, usize i, f64 level) noexcept {
 }
 
 inline f64 idx_to_time(f64 idx, f64 fs) noexcept {
-    return (fs > 0.0) ? (idx / fs) : (idx + 1.0);
+    return (fs > 0.0) ? (idx / fs) : idx;
 }
 
 struct Transition {
@@ -40,11 +40,11 @@ Array<Transition> find_transitions(ArrayRef<f64> x, f64 low, f64 high, Allocator
     const f64 trail = low + kLowPct * range;
     const f64 lead = low + kHighPct * range;
 
-    enum class State : u8 { kBelow = 0, kMid, kAbove };
+    enum class State : u8 { Below = 0, Mid, Above };
     auto classify = [trail, lead](f64 v) noexcept -> State {
-        if (v <= trail) return State::kBelow;
-        if (v >= lead) return State::kAbove;
-        return State::kMid;
+        if (v <= trail) return State::Below;
+        if (v >= lead) return State::Above;
+        return State::Mid;
     };
 
     State cur = classify(x[0]);
@@ -54,13 +54,13 @@ Array<Transition> find_transitions(ArrayRef<f64> x, f64 low, f64 high, Allocator
 
     for (usize i = 1; i < n; ++i) {
         const State s = classify(x[i]);
-        if (s == State::kBelow) {
+        if (s == State::Below) {
             in_rise = false;
             if (in_fall) {
                 out.push_back(Transition{-1, pending_start, crossing_idx(x, i - 1, trail)});
                 in_fall = false;
             }
-        } else if (s == State::kAbove) {
+        } else if (s == State::Above) {
             in_fall = false;
             if (in_rise) {
                 out.push_back(Transition{+1, pending_start, crossing_idx(x, i - 1, lead)});
@@ -68,18 +68,18 @@ Array<Transition> find_transitions(ArrayRef<f64> x, f64 low, f64 high, Allocator
             }
         }
 
-        if (cur == State::kBelow && s != State::kBelow && !in_rise) {
+        if (cur == State::Below && s != State::Below && !in_rise) {
             in_rise = true;
             pending_start = crossing_idx(x, i - 1, trail);
-            if (s == State::kAbove) {
+            if (s == State::Above) {
                 out.push_back(Transition{+1, pending_start, crossing_idx(x, i - 1, lead)});
                 in_rise = false;
             }
         }
-        if (cur == State::kAbove && s != State::kAbove && !in_fall) {
+        if (cur == State::Above && s != State::Above && !in_fall) {
             in_fall = true;
             pending_start = crossing_idx(x, i - 1, lead);
-            if (s == State::kBelow) {
+            if (s == State::Below) {
                 out.push_back(Transition{-1, pending_start, crossing_idx(x, i - 1, trail)});
                 in_fall = false;
             }
@@ -108,13 +108,10 @@ Array<DirectedCross> mid_crosses_directed(ArrayRef<f64> x, f64 mid, Allocator* a
     return out;
 }
 
-} // namespace
-
-SignalStatus statelevels(ArrayRef<f64> x, StateLevels& out) noexcept {
+StateLevels compute_statelevels(ArrayRef<f64> x) noexcept {
     const usize n = x.size();
     if (n == 0) {
-        out = {0.0, 0.0};
-        return SignalStatus::kOk;
+        return {0.0, 0.0};
     }
     bool have_finite = false;
     f64 xmin = 0.0;
@@ -131,8 +128,7 @@ SignalStatus statelevels(ArrayRef<f64> x, StateLevels& out) noexcept {
         }
     }
     if (!have_finite || !(xmax > xmin)) {
-        out = {xmin, xmax};
-        return SignalStatus::kOk;
+        return {xmin, xmax};
     }
 
     const f64 width = (xmax - xmin) / as<f64>(kHistBins);
@@ -163,16 +159,23 @@ SignalStatus statelevels(ArrayRef<f64> x, StateLevels& out) noexcept {
             high_bin = b;
         }
     }
-    out.low = xmin + (as<f64>(low_bin) + 0.5) * width;
-    out.high = xmin + (as<f64>(high_bin) + 0.5) * width;
-    return SignalStatus::kOk;
+    return {xmin + (as<f64>(low_bin) + 0.5) * width, xmin + (as<f64>(high_bin) + 0.5) * width};
 }
 
-SignalStatus midcross(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+} // namespace
+
+Result<StateLevels> statelevels(ArrayRef<f64> x) noexcept {
+    if (x.empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    return compute_statelevels(x);
+}
+
+Result<Array<f64>> midcross(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    const StateLevels lh = compute_statelevels(x);
     const f64 mid = lh.low + kMidPct * (lh.high - lh.low);
-    out = Array<f64>(alloc);
+    Array<f64> out(alloc);
     for (usize i = 0; i + 1 < x.size(); ++i) {
         const f64 a = x[i];
         const f64 b = x[i + 1];
@@ -180,23 +183,24 @@ SignalStatus midcross(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* alloc
             out.push_back(idx_to_time(crossing_idx(x, i, mid), fs));
         }
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus risetime_full(ArrayRef<f64> x, f64 fs, bool rising, RiseFallResult& out,
-                           Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<RiseFallResult> risetime_full(ArrayRef<f64> x, f64 fs, bool rising, Allocator* alloc) {
+    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    const StateLevels lh = compute_statelevels(x);
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<Transition> trs = find_transitions(x, lh.low, lh.high, scratch.allocator());
 
     const f64 div_f = (fs > 0.0) ? fs : 1.0;
     const f64 range = lh.high - lh.low;
-    out.ll = lh.low + kLowPct * range;
-    out.ul = lh.low + kHighPct * range;
-    out.dur = Array<f64>(alloc);
-    out.lt = Array<f64>(alloc);
-    out.ut = Array<f64>(alloc);
+    RiseFallResult out{
+        Array<f64>(alloc),
+        Array<f64>(alloc),
+        Array<f64>(alloc),
+        lh.low + kLowPct * range,
+        lh.low + kHighPct * range,
+    };
 
     for (usize i = 0; i < trs.size(); ++i) {
         const Transition& t = trs[i];
@@ -208,30 +212,29 @@ SignalStatus risetime_full(ArrayRef<f64> x, f64 fs, bool rising, RiseFallResult&
         out.lt.push_back(idx_to_time(lower_cross, fs));
         out.ut.push_back(idx_to_time(upper_cross, fs));
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus slewrate(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> slewrate(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    const StateLevels lh = compute_statelevels(x);
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<Transition> trs = find_transitions(x, lh.low, lh.high, scratch.allocator());
     const f64 div_f = (fs > 0.0) ? fs : 1.0;
     const f64 range = (lh.high - lh.low) * (kHighPct - kLowPct);
-    out = Array<f64>(alloc);
+    Array<f64> out(alloc);
     for (usize i = 0; i < trs.size(); ++i) {
         const f64 dur = (trs[i].end_idx - trs[i].start_idx) / div_f;
         out.push_back((dur > 0.0) ? (as<f64>(trs[i].sign) * range / dur) : 0.0);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus overshoot(ArrayRef<f64> x, Array<f64>& out, Allocator* alloc) {
-    out = Array<f64>(alloc);
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> overshoot(ArrayRef<f64> x, Allocator* alloc) {
+    Array<f64> out(alloc);
+    const StateLevels lh = compute_statelevels(x);
     const f64 range = lh.high - lh.low;
-    if (range <= 0.0) return SignalStatus::kOk;
+    if (range <= 0.0) return out;
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<Transition> trs = find_transitions(x, lh.low, lh.high, scratch.allocator());
     for (usize k = 0; k < trs.size(); ++k) {
@@ -246,15 +249,14 @@ SignalStatus overshoot(ArrayRef<f64> x, Array<f64>& out, Allocator* alloc) {
         }
         out.push_back(100.0 * (peak - lh.high) / range);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus undershoot(ArrayRef<f64> x, Array<f64>& out, Allocator* alloc) {
-    out = Array<f64>(alloc);
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> undershoot(ArrayRef<f64> x, Allocator* alloc) {
+    Array<f64> out(alloc);
+    const StateLevels lh = compute_statelevels(x);
     const f64 range = lh.high - lh.low;
-    if (range <= 0.0) return SignalStatus::kOk;
+    if (range <= 0.0) return out;
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<Transition> trs = find_transitions(x, lh.low, lh.high, scratch.allocator());
     for (usize k = 0; k < trs.size(); ++k) {
@@ -269,15 +271,17 @@ SignalStatus undershoot(ArrayRef<f64> x, Array<f64>& out, Allocator* alloc) {
         }
         out.push_back(100.0 * (lh.low - trough) / range);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus settlingtime(ArrayRef<f64> x, f64 fs, f64 tol, Array<f64>& out, Allocator* alloc) {
-    out = Array<f64>(alloc);
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> settlingtime(ArrayRef<f64> x, f64 fs, f64 tol, Allocator* alloc) {
+    if (!keel::is_finite(fs) || !keel::is_finite(tol) || !(tol > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    Array<f64> out(alloc);
+    const StateLevels lh = compute_statelevels(x);
     const f64 range = lh.high - lh.low;
-    if (range <= 0.0) return SignalStatus::kOk;
+    if (range <= 0.0) return out;
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<Transition> trs = find_transitions(x, lh.low, lh.high, scratch.allocator());
     const f64 div_f = (fs > 0.0) ? fs : 1.0;
@@ -294,28 +298,28 @@ SignalStatus settlingtime(ArrayRef<f64> x, f64 fs, f64 tol, Array<f64>& out, All
         const f64 settled = as<f64>(last_out) - t.start_idx;
         out.push_back(keel::max(0.0, settled) / div_f);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus pulsewidth(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> pulsewidth(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    const StateLevels lh = compute_statelevels(x);
     const f64 mid = lh.low + kMidPct * (lh.high - lh.low);
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<DirectedCross> crs = mid_crosses_directed(x, mid, scratch.allocator());
     const f64 div_f = (fs > 0.0) ? fs : 1.0;
-    out = Array<f64>(alloc);
+    Array<f64> out(alloc);
     for (usize i = 0; i + 1 < crs.size(); ++i) {
         if (crs[i].dir == +1 && crs[i + 1].dir == -1) {
             out.push_back((crs[i + 1].idx - crs[i].idx) / div_f);
         }
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus pulseperiod(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> pulseperiod(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    const StateLevels lh = compute_statelevels(x);
     const f64 mid = lh.low + kMidPct * (lh.high - lh.low);
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<DirectedCross> crs = mid_crosses_directed(x, mid, scratch.allocator());
@@ -324,36 +328,35 @@ SignalStatus pulseperiod(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* al
     for (usize i = 0; i < crs.size(); ++i) {
         if (crs[i].dir == +1) rising.push_back(crs[i].idx);
     }
-    out = Array<f64>(alloc);
+    Array<f64> out(alloc);
     for (usize i = 0; i + 1 < rising.size(); ++i) {
         out.push_back((rising[i + 1] - rising[i]) / div_f);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus pulsesep(ArrayRef<f64> x, f64 fs, Array<f64>& out, Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> pulsesep(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    const StateLevels lh = compute_statelevels(x);
     const f64 mid = lh.low + kMidPct * (lh.high - lh.low);
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<DirectedCross> crs = mid_crosses_directed(x, mid, scratch.allocator());
     const f64 div_f = (fs > 0.0) ? fs : 1.0;
-    out = Array<f64>(alloc);
+    Array<f64> out(alloc);
     for (usize i = 0; i + 1 < crs.size(); ++i) {
         if (crs[i].dir == -1 && crs[i + 1].dir == +1) {
             out.push_back((crs[i + 1].idx - crs[i].idx) / div_f);
         }
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus dutycycle(ArrayRef<f64> x, Array<f64>& out, Allocator* alloc) {
-    StateLevels lh;
-    (void)statelevels(x, lh);
+Result<Array<f64>> dutycycle(ArrayRef<f64> x, Allocator* alloc) {
+    const StateLevels lh = compute_statelevels(x);
     const f64 mid = lh.low + kMidPct * (lh.high - lh.low);
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<DirectedCross> crs = mid_crosses_directed(x, mid, scratch.allocator());
-    out = Array<f64>(alloc);
+    Array<f64> out(alloc);
     for (usize i = 0; i + 2 < crs.size(); ++i) {
         if (crs[i].dir == +1 && crs[i + 1].dir == -1 && crs[i + 2].dir == +1) {
             const f64 width = crs[i + 1].idx - crs[i].idx;
@@ -361,82 +364,82 @@ SignalStatus dutycycle(ArrayRef<f64> x, Array<f64>& out, Allocator* alloc) {
             if (period > 0.0) out.push_back(width / period);
         }
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
 // ============================================================================
-// Signal Regions of Interest (ROI)
+// Signal Regions of Interest (ROI) - 0-based inclusive [start, end]
 // ============================================================================
 
-SignalStatus binmask2sigroi(ArrayRef<u8> mask, Array<SigRoi>& out, Allocator* alloc) {
-    out = Array<SigRoi>(alloc);
+Result<Array<SigRoi>> binmask2sigroi(ByteRef mask, Allocator* alloc) {
+    Array<SigRoi> out(alloc);
     bool in_run = false;
     i64 cur_start = 0;
     for (usize i = 0; i < mask.size(); ++i) {
         const bool v = (mask[i] != 0);
         if (v && !in_run) {
             in_run = true;
-            cur_start = as<i64>(i + 1);
+            cur_start = as<i64>(i);
         } else if (!v && in_run) {
             in_run = false;
-            out.push_back(SigRoi{cur_start, as<i64>(i)});
+            out.push_back(SigRoi{cur_start, as<i64>(i - 1)});
         }
     }
     if (in_run) {
-        out.push_back(SigRoi{cur_start, as<i64>(mask.size())});
+        out.push_back(SigRoi{cur_start, as<i64>(mask.size() - 1)});
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus sigroi2binmask(ArrayRef<SigRoi> rois, i64 len_user, Array<u8>& out_mask,
-                            Allocator* alloc) {
-    if (len_user == 0) return SignalStatus::kInvalidArgument;
+Result<Array<u8>> sigroi2binmask(ArrayRef<SigRoi> rois, i64 len_user, Allocator* alloc) {
+    if (len_user == 0) return ErrorCode::InvalidArgument;
     i64 len = len_user;
     if (len < 0) {
         len = 0;
         for (usize i = 0; i < rois.size(); ++i) {
-            if (rois[i].end > len) len = rois[i].end;
+            if (rois[i].end >= 0 && rois[i].end + 1 > len) {
+                len = rois[i].end + 1;
+            }
         }
     }
-    out_mask = Array<u8>(as<usize>(len), u8{0}, alloc);
-    if (len == 0) return SignalStatus::kOk;
+    Array<u8> out_mask(as<usize>(len), u8{0}, alloc);
+    if (len == 0) return out_mask;
     for (usize i = 0; i < rois.size(); ++i) {
-        const i64 s = keel::max<i64>(1, rois[i].start);
-        const i64 e = keel::min<i64>(len, rois[i].end);
-        for (i64 k = s; k <= e; ++k) out_mask[as<usize>(k - 1)] = 1;
+        const i64 s = keel::max<i64>(0, rois[i].start);
+        const i64 e = keel::min<i64>(len - 1, rois[i].end);
+        for (i64 k = s; k <= e; ++k) out_mask[as<usize>(k)] = 1;
     }
-    return SignalStatus::kOk;
+    return out_mask;
 }
 
-SignalStatus extendsigroi(ArrayRef<SigRoi> rois, i64 l_pre, i64 l_post, Array<SigRoi>& out,
-                          Allocator* alloc) {
-    if (l_pre < 0 || l_post < 0) return SignalStatus::kInvalidArgument;
-    out = Array<SigRoi>(rois.size(), SigRoi{}, alloc);
+Result<Array<SigRoi>> extendsigroi(ArrayRef<SigRoi> rois, i64 l_pre, i64 l_post, Allocator* alloc) {
+    if (l_pre < 0 || l_post < 0) return ErrorCode::InvalidArgument;
+    Array<SigRoi> out(rois.size(), SigRoi{}, alloc);
     for (usize i = 0; i < rois.size(); ++i) {
         i64 s = rois[i].start - l_pre;
         const i64 e = rois[i].end + l_post;
-        if (s < 1) s = 1;
+        if (s < 0) s = 0;
         out[i] = SigRoi{s, e};
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus shortensigroi(ArrayRef<SigRoi> rois, i64 l_pre, i64 l_post, Array<SigRoi>& out,
-                           Allocator* alloc) {
-    if (l_pre < 0 || l_post < 0) return SignalStatus::kInvalidArgument;
-    out = Array<SigRoi>(alloc);
+Result<Array<SigRoi>> shortensigroi(ArrayRef<SigRoi> rois, i64 l_pre, i64 l_post,
+                                    Allocator* alloc) {
+    if (l_pre < 0 || l_post < 0) return ErrorCode::InvalidArgument;
+    Array<SigRoi> out(alloc);
     for (usize i = 0; i < rois.size(); ++i) {
         const i64 s = rois[i].start + l_pre;
         const i64 e = rois[i].end - l_post;
         if (s <= e) out.push_back(SigRoi{s, e});
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus mergesigroi(ArrayRef<SigRoi> rois, i64 sep, Array<SigRoi>& out, Allocator* alloc) {
-    if (sep < 0) return SignalStatus::kInvalidArgument;
-    out = Array<SigRoi>(alloc);
-    if (rois.empty()) return SignalStatus::kOk;
+Result<Array<SigRoi>> mergesigroi(ArrayRef<SigRoi> rois, i64 sep, Allocator* alloc) {
+    if (sep < 0) return ErrorCode::InvalidArgument;
+    Array<SigRoi> out(alloc);
+    if (rois.empty()) return out;
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<SigRoi> sorted(rois, scratch.allocator());
@@ -457,17 +460,16 @@ SignalStatus mergesigroi(ArrayRef<SigRoi> rois, i64 sep, Array<SigRoi>& out, All
         }
         out.push_back(SigRoi{s, e});
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus removesigroi(ArrayRef<SigRoi> rois, i64 max_len, Array<SigRoi>& out,
-                          Allocator* alloc) {
-    out = Array<SigRoi>(alloc);
+Result<Array<SigRoi>> removesigroi(ArrayRef<SigRoi> rois, i64 max_len, Allocator* alloc) {
+    Array<SigRoi> out(alloc);
     for (usize i = 0; i < rois.size(); ++i) {
         const i64 len = rois[i].end - rois[i].start + 1;
         if (len > max_len) out.push_back(rois[i]);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
 } // namespace keel::signal

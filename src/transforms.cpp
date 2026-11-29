@@ -32,7 +32,7 @@ c64 goertzel_bin(ArrayRef<f64> x, f64 k_zero_based) noexcept {
     return c64(y_re * pcw + y_im * psw, y_im * pcw - y_re * psw);
 }
 
-c64 goertzel_bin_c64(ArrayRef<c64> x, f64 k_zero_based) noexcept {
+c64 goertzel_bin(ArrayRef<c64> x, f64 k_zero_based) noexcept {
     const usize n = x.size();
     if (n == 0) {
         return c64(0.0, 0.0);
@@ -56,19 +56,23 @@ c64 goertzel_bin_c64(ArrayRef<c64> x, f64 k_zero_based) noexcept {
     return y * c64(pcw, -psw);
 }
 
-SignalStatus unwrap_phase(ArrayRef<f64> phase, MutArrayRef<f64> out, f64 period) noexcept {
+Error unwrap_phase(ArrayRef<f64> phase, MutArrayRef<f64> out) noexcept {
+    return unwrap_phase(phase, kTau, out);
+}
+
+Error unwrap_phase(ArrayRef<f64> phase, f64 period, MutArrayRef<f64> out) noexcept {
     const usize n = phase.size();
     if (out.size() < n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (n == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     if (!keel::is_finite(period) || !(period > 0.0)) {
         for (usize i = 0; i < n; ++i) {
             out[i] = phase[i];
         }
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     bool have_prev = false;
     f64 prev_in = 0.0;
@@ -92,27 +96,29 @@ SignalStatus unwrap_phase(ArrayRef<f64> phase, MutArrayRef<f64> out, f64 period)
         out[i] = prev_out;
         prev_in = cur_in;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus dftmtx(usize n, MutArrayRef<c64> out_col_major) noexcept {
-    if (n == 0 || out_col_major.size() / n < n) {
-        return SignalStatus::kInvalidArgument;
+Error dftmtx(MutMatRef<c64> out) noexcept {
+    if (out.empty() || out.rows() != out.cols()) {
+        return ErrorCode::InvalidArgument;
     }
+    const usize n = out.rows();
+    c64* out_ptr = out.data();
     const f64 base = -kTau / as<f64>(n);
     for (usize k = 0; k < n; ++k) {
         for (usize m = 0; m < n; ++m) {
             const f64 a = base * as<f64>(k) * as<f64>(m);
-            out_col_major[m * n + k] = c64(keel::cos(a), keel::sin(a));
+            out_ptr[m * n + k] = c64(keel::cos(a), keel::sin(a));
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
+Error dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
     const usize n = x.size();
-    if (out.size() < n) return SignalStatus::kInvalidArgument;
-    if (n == 0) return SignalStatus::kOk;
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    if (n == 0) return Error::ok();
     const f64 scale = kPi / as<f64>(n + 1);
     for (usize k = 0; k < n; ++k) {
         f64 s = 0.0;
@@ -121,22 +127,22 @@ SignalStatus dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
         }
         out[k] = s;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus idst(ArrayRef<f64> y, MutArrayRef<f64> out) noexcept {
+Error idst(ArrayRef<f64> y, MutArrayRef<f64> out) noexcept {
     const usize n = y.size();
-    const SignalStatus st = dst(y, out);
-    if (st != SignalStatus::kOk || n == 0) return st;
+    KEEL_TRY(dst(y, out));
+    if (n == 0) return Error::ok();
     const f64 scale = 2.0 / as<f64>(n + 1);
     for (usize i = 0; i < n; ++i) out[i] *= scale;
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus rceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
+Error rceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
     const usize n = x.size();
-    if (out.size() < n) return SignalStatus::kInvalidArgument;
-    if (n == 0) return SignalStatus::kOk;
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    if (n == 0) return Error::ok();
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> buf(n, c64(0.0, 0.0), scratch.allocator());
     keel::fft::fft_1d_real(x, buf.as_mut_ref());
@@ -146,17 +152,17 @@ SignalStatus rceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
     }
     keel::fft::ifft_1d_inplace(buf.as_mut_ref());
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus rceps_minphase(ArrayRef<f64> x, MutArrayRef<f64> cep_out,
-                            MutArrayRef<f64> minphase_out, Allocator* alloc) {
+Error rceps_minphase(ArrayRef<f64> x, MutArrayRef<f64> cep_out, MutArrayRef<f64> minphase_out,
+                     Allocator* alloc) {
     const usize n = x.size();
     if (cep_out.size() < n || minphase_out.size() < n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
-    const SignalStatus st = rceps(x, cep_out, alloc);
-    if (st != SignalStatus::kOk || n == 0) return st;
+    KEEL_TRY(rceps(x, cep_out, alloc));
+    if (n == 0) return Error::ok();
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> wbuf(n, c64(0.0, 0.0), scratch.allocator());
@@ -176,14 +182,13 @@ SignalStatus rceps_minphase(ArrayRef<f64> x, MutArrayRef<f64> cep_out,
     for (usize i = 0; i < n; ++i) wbuf[i] = keel::exp(wbuf[i]);
     keel::fft::ifft_1d_inplace(wbuf.as_mut_ref());
     for (usize i = 0; i < n; ++i) minphase_out[i] = wbuf[i].real();
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus cceps(ArrayRef<f64> x, MutArrayRef<f64> out, f64* nd_out, Allocator* alloc) {
+Result<f64> cceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
     const usize n = x.size();
-    if (nd_out) *nd_out = 0.0;
-    if (out.size() < n) return SignalStatus::kInvalidArgument;
-    if (n == 0) return SignalStatus::kOk;
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    if (n == 0) return 0.0;
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> buf(n, c64(0.0, 0.0), scratch.allocator());
@@ -209,24 +214,23 @@ SignalStatus cceps(ArrayRef<f64> x, MutArrayRef<f64> out, f64* nd_out, Allocator
     for (usize i = 0; i < n; ++i) {
         ph[i] -= kPi * nd * as<f64>(i) / as<f64>(nh);
     }
-    if (nd_out) *nd_out = nd;
     for (usize i = 0; i < n; ++i) buf[i] = c64(lmag[i], ph[i]);
     keel::fft::ifft_1d_inplace(buf.as_mut_ref());
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
-    return SignalStatus::kOk;
+    return nd;
 }
 
-SignalStatus icceps(ArrayRef<f64> c, MutArrayRef<f64> out, Allocator* alloc) {
+Error icceps(ArrayRef<f64> c, MutArrayRef<f64> out, Allocator* alloc) {
     const usize n = c.size();
-    if (out.size() < n) return SignalStatus::kInvalidArgument;
-    if (n == 0) return SignalStatus::kOk;
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    if (n == 0) return Error::ok();
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> buf(n, c64(0.0, 0.0), scratch.allocator());
     keel::fft::fft_1d_real(c, buf.as_mut_ref());
     for (usize i = 0; i < n; ++i) buf[i] = keel::exp(buf[i]);
     keel::fft::ifft_1d_inplace(buf.as_mut_ref());
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 namespace {
@@ -239,26 +243,27 @@ usize czt_next_pow2(usize n) noexcept {
 
 } // namespace
 
-SignalStatus czt_batch(ArrayRef<c64> x_col_major, usize n_rows, usize n_cols, usize m, c64 w, c64 a,
-                       MutArrayRef<c64> out_col_major, Allocator* alloc) {
-    if (m == 0) return SignalStatus::kInvalidArgument;
-    if (!keel::is_finite(w.real()) || !keel::is_finite(w.imag()) ||
+Error czt_batch(MatRef<c64> x, usize m, c64 w, c64 a, MutMatRef<c64> out, Allocator* alloc) {
+    if (m == 0 || !keel::is_finite(w.real()) || !keel::is_finite(w.imag()) ||
         !keel::is_finite(a.real()) || !keel::is_finite(a.imag()) ||
         (w.real() == 0.0 && w.imag() == 0.0) || (a.real() == 0.0 && a.imag() == 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
-    if (n_rows == 0 || n_cols == 0) return SignalStatus::kOk;
-    if (x_col_major.size() / n_cols < n_rows || out_col_major.size() / n_cols < m) {
-        return SignalStatus::kInvalidArgument;
+    if (x.empty()) return Error::ok();
+    const usize n_rows = x.rows();
+    const usize n_cols = x.cols();
+    if (out.rows() != m || out.cols() != n_cols) {
+        return ErrorCode::InvalidArgument;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> x_copy(scratch.allocator());
-    const c64* x_ptr = x_col_major.data();
+    const c64* x_ptr = x.data();
+    c64* out_ptr = out.data();
     const usize total_in = n_rows * n_cols;
     const usize total_out = m * n_cols;
-    if (out_col_major.data() < x_ptr + total_in && x_ptr < out_col_major.data() + total_out) {
-        x_copy = Array<c64>::from(x_col_major.slice(0, total_in), scratch.allocator());
+    if (out_ptr < x_ptr + total_in && x_ptr < out_ptr + total_out) {
+        x_copy = Array<c64>::from(ArrayRef<c64>(x_ptr, total_in), scratch.allocator());
         x_ptr = x_copy.data();
     }
     const usize conv_len = czt_next_pow2(n_rows + m - 1);
@@ -285,7 +290,7 @@ SignalStatus czt_batch(ArrayRef<c64> x_col_major, usize n_rows, usize n_cols, us
     }
 
     auto plan_res = keel::fft::FftPlan1D::create(conv_len, scratch.allocator());
-    if (!plan_res.is_ok()) return SignalStatus::kInvalidArgument;
+    if (!plan_res.is_ok()) return ErrorCode::InvalidArgument;
     const keel::fft::FftPlan1D& plan = plan_res.value();
     plan.exec_inplace(h.as_mut_ref(), keel::fft::FftDirection::Forward);
 
@@ -297,23 +302,23 @@ SignalStatus czt_batch(ArrayRef<c64> x_col_major, usize n_rows, usize n_cols, us
         plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Forward);
         for (usize i = 0; i < conv_len; ++i) g[i] *= h[i];
         plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Inverse);
-        c64* ycol = out_col_major.data() + col * m;
+        c64* ycol = out_ptr + col * m;
         for (usize k = 0; k < m; ++k) ycol[k] = g[k] * post[k];
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus czt_batch_real(ArrayRef<f64> x_col_major, usize n_rows, usize n_cols, usize m, c64 w,
-                            c64 a, MutArrayRef<c64> out_col_major, Allocator* alloc) {
-    if (m == 0) return SignalStatus::kInvalidArgument;
-    if (!keel::is_finite(w.real()) || !keel::is_finite(w.imag()) ||
+Error czt_batch(MatRef<f64> x, usize m, c64 w, c64 a, MutMatRef<c64> out, Allocator* alloc) {
+    if (m == 0 || !keel::is_finite(w.real()) || !keel::is_finite(w.imag()) ||
         !keel::is_finite(a.real()) || !keel::is_finite(a.imag()) ||
         (w.real() == 0.0 && w.imag() == 0.0) || (a.real() == 0.0 && a.imag() == 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
-    if (n_rows == 0 || n_cols == 0) return SignalStatus::kOk;
-    if (x_col_major.size() / n_cols < n_rows || out_col_major.size() / n_cols < m) {
-        return SignalStatus::kInvalidArgument;
+    if (x.empty()) return Error::ok();
+    const usize n_rows = x.rows();
+    const usize n_cols = x.cols();
+    if (out.rows() != m || out.cols() != n_cols) {
+        return ErrorCode::InvalidArgument;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -341,27 +346,35 @@ SignalStatus czt_batch_real(ArrayRef<f64> x_col_major, usize n_rows, usize n_col
     }
 
     auto plan_res = keel::fft::FftPlan1D::create(conv_len, scratch.allocator());
-    if (!plan_res.is_ok()) return SignalStatus::kInvalidArgument;
+    if (!plan_res.is_ok()) return ErrorCode::InvalidArgument;
     const keel::fft::FftPlan1D& plan = plan_res.value();
     plan.exec_inplace(h.as_mut_ref(), keel::fft::FftDirection::Forward);
 
+    const f64* x_ptr = x.data();
+    c64* out_ptr = out.data();
     Array<c64> g(conv_len, c64(0.0, 0.0), scratch.allocator());
     for (usize col = 0; col < n_cols; ++col) {
-        const f64* xcol = x_col_major.data() + col * n_rows;
+        const f64* xcol = x_ptr + col * n_rows;
         for (usize n = 0; n < n_rows; ++n) g[n] = xcol[n] * pre[n];
         for (usize n = n_rows; n < conv_len; ++n) g[n] = c64(0.0, 0.0);
         plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Forward);
         for (usize i = 0; i < conv_len; ++i) g[i] *= h[i];
         plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Inverse);
-        c64* ycol = out_col_major.data() + col * m;
+        c64* ycol = out_ptr + col * m;
         for (usize k = 0; k < m; ++k) ycol[k] = g[k] * post[k];
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus czt(ArrayRef<c64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out, Allocator* alloc) {
-    if (x.empty()) return SignalStatus::kOk;
-    return czt_batch(x, x.size(), 1, m, w, a, out, alloc);
+Error czt(ArrayRef<c64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out, Allocator* alloc) {
+    if (m == 0 || out.size() < m) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (x.empty()) {
+        return Error::ok();
+    }
+    return czt_batch(MatRef<c64>(x, x.size(), 1), m, w, a, MutMatRef<c64>(out.slice(0, m), m, 1),
+                     alloc);
 }
 
 } // namespace keel::signal

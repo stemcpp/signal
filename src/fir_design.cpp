@@ -1,5 +1,6 @@
 #include "keel/signal.h"
 
+#include "keel/arena.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 
@@ -7,9 +8,10 @@ namespace keel::signal {
 
 namespace {
 
-bool solve_spd_or_lu(const f64* a_in, usize n, const f64* b_in, f64* x_out, Allocator* alloc) {
-    Array<f64> L(n * n, 0.0, alloc);
-    Array<f64> y(n, 0.0, alloc);
+bool solve_spd_or_lu(const f64* a_in, usize n, const f64* b_in, f64* x_out,
+                     Allocator* scratch_alloc) {
+    Array<f64> L(n * n, 0.0, scratch_alloc);
+    Array<f64> y(n, 0.0, scratch_alloc);
 
     bool chol_ok = true;
     for (usize i = 0; i < n && chol_ok; ++i) {
@@ -127,11 +129,11 @@ struct PmGridPoint {
 
 } // namespace
 
-SignalStatus fir1_single(i32 order, f64 wn, bool highpass, MutArrayRef<f64> out_b) noexcept {
-    if (order < 1 || !is_finite(wn) || !(wn > 0.0 && wn < 1.0)) return SignalStatus::kInvalidArgument;
-    if (highpass && ((order & 1) != 0)) return SignalStatus::kInvalidArgument;
+Error fir1_single(i32 order, f64 wn, bool highpass, MutArrayRef<f64> out_b) noexcept {
+    if (order < 1 || !is_finite(wn) || !(wn > 0.0 && wn < 1.0)) return ErrorCode::InvalidArgument;
+    if (highpass && ((order & 1) != 0)) return ErrorCode::InvalidArgument;
     const usize filt_len = as<usize>(order + 1);
-    if (out_b.size() != filt_len) return SignalStatus::kInvalidArgument;
+    if (out_b.size() != filt_len) return ErrorCode::InvalidArgument;
 
     const f64 wc = kPi * wn;
     const f64 half = as<f64>(order) / 2.0;
@@ -148,16 +150,16 @@ SignalStatus fir1_single(i32 order, f64 wn, bool highpass, MutArrayRef<f64> out_
     if (abs(gain) > 1e-15) {
         for (usize i = 0; i < filt_len; ++i) out_b[i] /= gain;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, ArrayRef<f64> window,
-                            bool scale, Array<f64>& out_b, Allocator* alloc) {
+Error fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, ArrayRef<f64> window,
+                     bool scale, MutArrayRef<f64> out_b, Allocator* alloc) {
     const usize nw = wn.size();
-    if (order < 1 || nw == 0) return SignalStatus::kInvalidArgument;
+    if (order < 1 || nw == 0) return ErrorCode::InvalidArgument;
     for (usize k = 0; k < nw; ++k) {
-        if (!(wn[k] > 0.0 && wn[k] < 1.0)) return SignalStatus::kInvalidArgument;
-        if (k > 0 && !(wn[k] > wn[k - 1])) return SignalStatus::kInvalidArgument;
+        if (!(wn[k] > 0.0 && wn[k] < 1.0)) return ErrorCode::InvalidArgument;
+        if (k > 0 && !(wn[k] > wn[k - 1])) return ErrorCode::InvalidArgument;
     }
 
     const bool pass_at_nyquist = ((nw % 2 == 1) ? !first_band_pass : first_band_pass);
@@ -166,15 +168,17 @@ SignalStatus fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, A
     }
 
     const usize filt_len = as<usize>(order + 1);
-    if (!window.empty() && window.size() != filt_len) return SignalStatus::kInvalidArgument;
+    if (out_b.size() != filt_len || (!window.empty() && window.size() != filt_len)) {
+        return ErrorCode::InvalidArgument;
+    }
 
-    Array<f64> edges(nw + 2, 0.0, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> edges(nw + 2, 0.0, scratch.allocator());
     edges[0] = 0.0;
     for (usize k = 0; k < nw; ++k) edges[k + 1] = wn[k];
     edges[nw + 1] = 1.0;
 
     const f64 half = as<f64>(order) / 2.0;
-    out_b.resize(filt_len);
     for (usize i = 0; i < filt_len; ++i) out_b[i] = 0.0;
 
     for (usize b = 0; b <= nw; ++b) {
@@ -211,42 +215,45 @@ SignalStatus fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, A
             for (usize i = 0; i < filt_len; ++i) out_b[i] /= gain;
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
-                  ArrayRef<f64> window, Array<f64>& out_b, Allocator* alloc) {
+Error fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
+           ArrayRef<f64> window, MutArrayRef<f64> out_b, Allocator* alloc) {
     const usize nf = f.size();
-    if (order <= 0 || nf < 2 || m.size() != nf) return SignalStatus::kInvalidArgument;
-    if (f[0] != 0.0 || f[nf - 1] != 1.0) return SignalStatus::kInvalidArgument;
+    if (order <= 0 || nf < 2 || m.size() != nf) return ErrorCode::InvalidArgument;
+    if (f[0] != 0.0 || f[nf - 1] != 1.0) return ErrorCode::InvalidArgument;
     for (usize i = 0; i < nf; ++i) {
-        if (!is_finite(f[i]) || !is_finite(m[i])) return SignalStatus::kInvalidArgument;
-        if (i > 0 && f[i] < f[i - 1]) return SignalStatus::kInvalidArgument;
+        if (!is_finite(f[i]) || !is_finite(m[i])) return ErrorCode::InvalidArgument;
+        if (i > 0 && f[i] < f[i - 1]) return ErrorCode::InvalidArgument;
     }
 
     if ((order % 2) == 1 && m[nf - 1] != 0.0) order += 1;
     const i32 nn = order + 1;
-    if (!window.empty() && as<i32>(window.size()) != nn) return SignalStatus::kInvalidArgument;
+    if (out_b.size() != as<usize>(nn) || (!window.empty() && as<i32>(window.size()) != nn)) {
+        return ErrorCode::InvalidArgument;
+    }
 
     const bool npt_default = (npt_in <= 0);
     i32 npt = npt_default ? 512 : npt_in;
     if (!npt_default) {
-        if (2 * npt < nn) return SignalStatus::kInvalidArgument;
+        if (2 * npt < nn) return ErrorCode::InvalidArgument;
     } else if (2 * npt < nn) {
         npt = (nn + 1) / 2;
     }
     npt = next_pow2_i32(npt);
     const i32 lap = (lap_in > 0) ? lap_in : (npt / 25);
 
+    ArenaTemp scratch = keel::get_scratch(alloc);
     const i32 npt1 = npt + 1;
-    Array<c64> h_half(as<usize>(npt1), c64(0.0, 0.0), alloc);
+    Array<c64> h_half(as<usize>(npt1), c64(0.0, 0.0), scratch.allocator());
     auto put_h = [&](i32 j1, f64 val) noexcept -> bool {
         if (j1 < 1 || j1 > npt1) return false;
         h_half[as<usize>(j1 - 1)] = c64(val, 0.0);
         return true;
     };
 
-    if (!put_h(1, m[0])) return SignalStatus::kInvalidArgument;
+    if (!put_h(1, m[0])) return ErrorCode::InvalidArgument;
     i32 nb = 1;
     for (usize i = 0; i + 1 < nf; ++i) {
         const f64 df = f[i + 1] - f[i];
@@ -257,11 +264,11 @@ SignalStatus fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 l
         } else {
             ne = as<i32>(floor(f[i + 1] * as<f64>(npt1)));
         }
-        if (nb < 1 || ne > npt1) return SignalStatus::kInvalidArgument;
+        if (nb < 1 || ne > npt1) return ErrorCode::InvalidArgument;
         for (i32 j = nb; j <= ne; ++j) {
             const f64 inc = (ne == nb) ? 0.0 : (as<f64>(j - nb) / as<f64>(ne - nb));
             if (!put_h(j, inc * m[i + 1] + (1.0 - inc) * m[i])) {
-                return SignalStatus::kInvalidArgument;
+                return ErrorCode::InvalidArgument;
             }
         }
         nb = ne + 1;
@@ -274,13 +281,12 @@ SignalStatus fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 l
     }
 
     const usize n_full = as<usize>(2 * npt);
-    Array<c64> spec(n_full, c64(0.0, 0.0), alloc);
+    Array<c64> spec(n_full, c64(0.0, 0.0), scratch.allocator());
     for (i32 k = 0; k <= npt; ++k) spec[as<usize>(k)] = h_half[as<usize>(k)];
     for (i32 k = 1; k < npt; ++k) spec[as<usize>(npt + k)] = conj(h_half[as<usize>(npt - k)]);
 
     fft::ifft_1d_inplace(spec.as_mut_ref());
 
-    out_b.resize(as<usize>(nn));
     for (i32 k = 0; k < nn; ++k) {
         const f64 w = window.empty()
                           ? ((nn == 1) ? 1.0
@@ -288,45 +294,46 @@ SignalStatus fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 l
                           : window[as<usize>(k)];
         out_b[as<usize>(k)] = spec[as<usize>(k)].real() * w;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFtype ftype,
-                   MutArrayRef<f64> out_b, Allocator* alloc) {
+Error firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFtype ftype,
+            MutArrayRef<f64> out_b, Allocator* alloc) {
     const usize fn = f.size();
     if (order < 1 || fn == 0 || a.size() != fn || (fn % 2) != 0 ||
         out_b.size() != as<usize>(order + 1)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     for (usize i = 0; i < fn; ++i) {
         if (!is_finite(f[i]) || !is_finite(a[i]) || f[i] < 0.0 || f[i] > 1.0) {
-            return SignalStatus::kInvalidArgument;
+            return ErrorCode::InvalidArgument;
         }
-        if (i > 0 && f[i] < f[i - 1]) return SignalStatus::kInvalidArgument;
+        if (i > 0 && f[i] < f[i - 1]) return ErrorCode::InvalidArgument;
     }
     const usize num_bands = fn / 2;
     if (!w.empty()) {
-        if (w.size() != num_bands) return SignalStatus::kInvalidArgument;
+        if (w.size() != num_bands) return ErrorCode::InvalidArgument;
         for (usize k = 0; k < num_bands; ++k) {
-            if (!(w[k] > 0.0) || !is_finite(w[k])) return SignalStatus::kInvalidArgument;
+            if (!(w[k] > 0.0) || !is_finite(w[k])) return ErrorCode::InvalidArgument;
         }
     }
 
-    const bool anti_sym = (ftype != FirFtype::kStandard);
+    const bool anti_sym = (ftype != FirFtype::Standard);
     const bool odd_n = (order % 2) != 0;
     const usize K = (!odd_n && !anti_sym) ? as<usize>(order / 2 + 1)
                   : (!odd_n && anti_sym)  ? as<usize>(order / 2)
                                           : as<usize>((order + 1) / 2);
 
-    Array<f64> alpha(K, 0.0, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> alpha(K, 0.0, scratch.allocator());
     for (usize i = 0; i < K; ++i) {
         if (!odd_n && !anti_sym) alpha[i] = as<f64>(i);
         else if (!odd_n && anti_sym) alpha[i] = as<f64>(i + 1);
         else alpha[i] = as<f64>(i) + 0.5;
     }
 
-    Array<f64> Q(K * K, 0.0, alloc);
-    Array<f64> bvec(K, 0.0, alloc);
+    Array<f64> Q(K * K, 0.0, scratch.allocator());
+    Array<f64> bvec(K, 0.0, scratch.allocator());
 
     for (usize k = 0; k < num_bands; ++k) {
         const f64 w1 = kPi * f[2 * k];
@@ -360,9 +367,9 @@ SignalStatus firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
         }
     }
 
-    Array<f64> c(K, 0.0, alloc);
-    if (!solve_spd_or_lu(Q.data(), K, bvec.data(), c.data(), alloc)) {
-        return SignalStatus::kInvalidArgument;
+    Array<f64> c(K, 0.0, scratch.allocator());
+    if (!solve_spd_or_lu(Q.data(), K, bvec.data(), c.data(), scratch.allocator())) {
+        return ErrorCode::InvalidArgument;
     }
 
     if (!odd_n && !anti_sym) {
@@ -396,27 +403,27 @@ SignalStatus firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
             out_b[M + 1 + k] = -v;
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFtype ftype,
-                   MutArrayRef<f64> out_b, f64& out_err, Allocator* alloc) {
+Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFtype ftype,
+                  MutArrayRef<f64> out_b, Allocator* alloc) {
     const usize fn = f.size();
     if (order < 3 || fn == 0 || a.size() != fn || (fn % 2) != 0 ||
         out_b.size() != as<usize>(order + 1)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize num_bands = fn / 2;
-    if (!w.empty() && w.size() != num_bands) return SignalStatus::kInvalidArgument;
+    if (!w.empty() && w.size() != num_bands) return ErrorCode::InvalidArgument;
     for (usize i = 0; i < fn; ++i) {
         if (!is_finite(f[i]) || !is_finite(a[i]) || f[i] < 0.0 || f[i] > 1.0) {
-            return SignalStatus::kInvalidArgument;
+            return ErrorCode::InvalidArgument;
         }
-        if (i > 0 && f[i] < f[i - 1]) return SignalStatus::kInvalidArgument;
+        if (i > 0 && f[i] < f[i - 1]) return ErrorCode::InvalidArgument;
     }
 
-    const bool is_diff = (ftype == FirFtype::kDifferentiator);
-    const bool anti_sym = (ftype != FirFtype::kStandard);
+    const bool is_diff = (ftype == FirFtype::Differentiator);
+    const bool anti_sym = (ftype != FirFtype::Standard);
     enum : i32 { kTypeI = 1, kTypeII = 2, kTypeIII = 3, kTypeIV = 4 };
     const i32 filter_type =
         !anti_sym ? ((order % 2 == 0) ? kTypeI : kTypeII) : ((order % 2 == 0) ? kTypeIII : kTypeIV);
@@ -433,14 +440,16 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
 
     f64 total_width = 0.0;
     for (usize k = 0; k < num_bands; ++k) total_width += f[2 * k + 1] - f[2 * k];
-    if (total_width <= 0.0) return SignalStatus::kInvalidArgument;
+    if (total_width <= 0.0) return ErrorCode::InvalidArgument;
 
     f64 df = 1.0 / (as<f64>(kLgrid) * as<f64>(r));
     if (total_width / df < as<f64>(n_extr + 4 * num_bands)) {
         df = total_width / as<f64>(kLgrid * as<i32>(r));
     }
 
-    Array<PmGridPoint> grid(alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* s_alloc = scratch.allocator();
+    Array<PmGridPoint> grid(s_alloc);
     grid.reserve(as<usize>(total_width / df) + 4 * num_bands);
 
     for (usize k = 0; k < num_bands; ++k) {
@@ -451,9 +460,9 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
         const f64 a1 = a[2 * k];
         const f64 a2 = a[2 * k + 1];
         const f64 wt = w.empty() ? 1.0 : w[k];
-        if (!is_finite(wt) || !(wt > 0.0)) return SignalStatus::kInvalidArgument;
+        if (!is_finite(wt) || !(wt > 0.0)) return ErrorCode::InvalidArgument;
 
-        Array<f64> f_band(alloc);
+        Array<f64> f_band(s_alloc);
         f64 f_cur =
             ((filter_type == kTypeIII || filter_type == kTypeIV) && k == 0 && f1 == 0.0) ? df : f1;
         while (f_cur <= f2 + 1e-15) {
@@ -509,12 +518,12 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
             grid.push_back(pt);
         }
     }
-    if (grid.size() < n_extr + 1) return SignalStatus::kInvalidArgument;
+    if (grid.size() < n_extr + 1) return ErrorCode::InvalidArgument;
 
-    Array<usize> extr(n_extr, usize{0}, alloc);
+    Array<usize> extr(n_extr, usize{0}, s_alloc);
     {
-        Array<usize> band_start(num_bands, usize{0}, alloc);
-        Array<usize> band_end(num_bands, usize{0}, alloc);
+        Array<usize> band_start(num_bands, usize{0}, s_alloc);
+        Array<usize> band_end(num_bands, usize{0}, s_alloc);
         i32 cur_band = -1;
         for (usize i = 0; i < grid.size(); ++i) {
             const i32 b = grid[i].band;
@@ -526,7 +535,7 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
         }
         band_end[as<usize>(cur_band)] = grid.size() - 1;
 
-        Array<usize> per_band(num_bands, usize{0}, alloc);
+        Array<usize> per_band(num_bands, usize{0}, s_alloc);
         usize assigned = 0;
         for (usize k = 0; k < num_bands; ++k) {
             const f64 bw = f[2 * k + 1] - f[2 * k];
@@ -562,16 +571,16 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
         }
     }
 
-    Array<f64> xk(n_extr, 0.0, alloc);
-    Array<f64> gammak(n_extr, 0.0, alloc);
-    Array<f64> ck(n_extr, 0.0, alloc);
-    Array<f64> xkp(r, 0.0, alloc);
-    Array<f64> ckp(r, 0.0, alloc);
-    Array<f64> gkp(r, 0.0, alloc);
-    Array<f64> err_grid(grid.size(), 0.0, alloc);
-    Array<usize> new_extr(alloc);
+    Array<f64> xk(n_extr, 0.0, s_alloc);
+    Array<f64> gammak(n_extr, 0.0, s_alloc);
+    Array<f64> ck(n_extr, 0.0, s_alloc);
+    Array<f64> xkp(r, 0.0, s_alloc);
+    Array<f64> ckp(r, 0.0, s_alloc);
+    Array<f64> gkp(r, 0.0, s_alloc);
+    Array<f64> err_grid(grid.size(), 0.0, s_alloc);
+    Array<usize> new_extr(s_alloc);
     new_extr.reserve(n_extr + 8);
-    Array<usize> peaks(alloc);
+    Array<usize> peaks(s_alloc);
     peaks.reserve(grid.size() / 2 + 8);
 
     f64 delta = 0.0;
@@ -641,7 +650,8 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
             const bool same_r = (i + 1 < grid.size()) && (grid[i + 1].band == grid[i].band);
             const f64 abs_l = same_l ? abs(err_grid[i - 1]) : -1.0;
             const f64 abs_r = same_r ? abs(err_grid[i + 1]) : -1.0;
-            const bool is_peak = (!same_l || !same_r) ? (abs_e > 0.0) : ((abs_e > abs_l) && (abs_e >= abs_r));
+            const bool is_peak =
+                (!same_l || !same_r) ? (abs_e > 0.0) : ((abs_e > abs_l) && (abs_e >= abs_r));
             if (is_peak) peaks.push_back(i);
         }
         for (usize pi = 0; pi < peaks.size(); ++pi) {
@@ -680,13 +690,13 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
 
     compute_poly();
 
-    Array<f64> hs(L + 1, 0.0, alloc);
+    Array<f64> hs(L + 1, 0.0, s_alloc);
     for (usize m = 0; m <= L; ++m) {
         const f64 wm = kPi * as<f64>(m) / as<f64>(L);
         hs[m] = bary_eval(xkp.data(), ckp.data(), gkp.data(), r, cos(wm));
     }
 
-    Array<f64> acoef(L + 1, 0.0, alloc);
+    Array<f64> acoef(L + 1, 0.0, s_alloc);
     for (usize k = 0; k <= L; ++k) {
         f64 sum = 0.5 * hs[0] + 0.5 * hs[L] * ((k % 2 == 0) ? 1.0 : -1.0);
         for (usize m = 1; m < L; ++m) {
@@ -706,7 +716,7 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
             out_b[L + k] = v;
         }
     } else if (filter_type == kTypeII) {
-        Array<f64> b(L + 1, 0.0, alloc);
+        Array<f64> b(L + 1, 0.0, s_alloc);
         b[0] = acoef[0] + (L >= 1 ? 0.5 * acoef[1] : 0.0);
         for (usize n = 1; n + 1 <= L; ++n) b[n] = 0.5 * (acoef[n] + acoef[n + 1]);
         if (L >= 1) b[L] = 0.5 * acoef[L];
@@ -717,7 +727,7 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
         }
     } else if (filter_type == kTypeIII) {
         const usize lh = L + 1;
-        Array<f64> c(lh + 1, 0.0, alloc);
+        Array<f64> c(lh + 1, 0.0, s_alloc);
         c[1] = acoef[0] - (L >= 2 ? 0.5 * acoef[2] : 0.0);
         for (usize n = 2; n <= lh; ++n) {
             const f64 am1 = (n - 1 <= L) ? acoef[n - 1] : 0.0;
@@ -731,7 +741,7 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
             out_b[lh + n] = v;
         }
     } else {
-        Array<f64> dvec(L + 2, 0.0, alloc);
+        Array<f64> dvec(L + 2, 0.0, s_alloc);
         dvec[1] = (L >= 1) ? (acoef[0] - 0.5 * acoef[1]) : acoef[0];
         for (usize n = 2; n <= L; ++n) dvec[n] = 0.5 * (acoef[n - 1] - acoef[n]);
         dvec[L + 1] = (L >= 1) ? (0.5 * acoef[L]) : 0.0;
@@ -747,8 +757,7 @@ SignalStatus firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
         for (usize i = 0; i <= as<usize>(order); ++i) out_b[i] = -out_b[i];
     }
 
-    out_err = abs(delta);
-    return SignalStatus::kOk;
+    return abs(delta);
 }
 
 } // namespace keel::signal

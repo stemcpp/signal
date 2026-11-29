@@ -1,5 +1,6 @@
 #include "keel/signal.h"
 
+#include "keel/arena.h"
 #include "keel/array.h"
 
 namespace keel::signal {
@@ -60,30 +61,31 @@ void unpermute_sequency(const f64* in, f64* out, usize n, i32 log2n) noexcept {
     }
 }
 
-SignalStatus fwht_impl(ArrayRef<f64> x, MutArrayRef<f64> out, FwhtOrdering ordering, bool forward,
-                       Allocator* alloc) {
+Error fwht_impl(ArrayRef<f64> x, FwhtOrdering ordering, bool forward, MutArrayRef<f64> out,
+                Allocator* alloc) {
     const usize n = out.size();
     if (!is_pow2(n)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const i32 log2n = log2_pow2(n);
     const usize to_copy = keel::min(x.size(), n);
 
-    Array<f64> buf(n, 0.0, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> buf(n, 0.0, scratch.allocator());
     if (forward) {
         for (usize i = 0; i < to_copy; ++i) {
             buf[i] = x[i];
         }
     } else {
-        Array<f64> raw(n, 0.0, alloc);
+        Array<f64> raw(n, 0.0, scratch.allocator());
         for (usize i = 0; i < to_copy; ++i) {
             raw[i] = x[i];
         }
-        if (ordering == FwhtOrdering::kHadamard) {
+        if (ordering == FwhtOrdering::Hadamard) {
             for (usize i = 0; i < n; ++i) {
                 buf[i] = raw[i];
             }
-        } else if (ordering == FwhtOrdering::kDyadic) {
+        } else if (ordering == FwhtOrdering::Dyadic) {
             permute_dyadic(raw.data(), buf.data(), n, log2n);
         } else {
             unpermute_sequency(raw.data(), buf.data(), n, log2n);
@@ -97,11 +99,11 @@ SignalStatus fwht_impl(ArrayRef<f64> x, MutArrayRef<f64> out, FwhtOrdering order
         for (usize i = 0; i < n; ++i) {
             buf[i] *= inv;
         }
-        if (ordering == FwhtOrdering::kHadamard) {
+        if (ordering == FwhtOrdering::Hadamard) {
             for (usize i = 0; i < n; ++i) {
                 out[i] = buf[i];
             }
-        } else if (ordering == FwhtOrdering::kDyadic) {
+        } else if (ordering == FwhtOrdering::Dyadic) {
             permute_dyadic(buf.data(), out.data(), n, log2n);
         } else {
             permute_sequency(buf.data(), out.data(), n, log2n);
@@ -111,17 +113,25 @@ SignalStatus fwht_impl(ArrayRef<f64> x, MutArrayRef<f64> out, FwhtOrdering order
             out[i] = buf[i];
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 } // namespace
 
-SignalStatus fwht(ArrayRef<f64> x, MutArrayRef<f64> out, FwhtOrdering ordering, Allocator* alloc) {
-    return fwht_impl(x, out, ordering, true, alloc);
+Error fwht(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
+    return fwht_impl(x, FwhtOrdering::Sequency, true, out, alloc);
 }
 
-SignalStatus ifwht(ArrayRef<f64> x, MutArrayRef<f64> out, FwhtOrdering ordering, Allocator* alloc) {
-    return fwht_impl(x, out, ordering, false, alloc);
+Error fwht(ArrayRef<f64> x, FwhtOrdering ordering, MutArrayRef<f64> out, Allocator* alloc) {
+    return fwht_impl(x, ordering, true, out, alloc);
+}
+
+Error ifwht(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
+    return fwht_impl(x, FwhtOrdering::Sequency, false, out, alloc);
+}
+
+Error ifwht(ArrayRef<f64> x, FwhtOrdering ordering, MutArrayRef<f64> out, Allocator* alloc) {
+    return fwht_impl(x, ordering, false, out, alloc);
 }
 
 } // namespace keel::signal

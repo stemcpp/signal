@@ -1,6 +1,7 @@
 #include "keel/signal.h"
 
 #include "keel/algo.h"
+#include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
 
@@ -9,7 +10,9 @@ namespace keel::signal {
 namespace {
 
 inline bool is_nan_scalar(f64 v) noexcept { return keel::is_nan(v); }
-inline bool is_nan_scalar(c64 v) noexcept { return keel::is_nan(v.real()) || keel::is_nan(v.imag()); }
+inline bool is_nan_scalar(c64 v) noexcept {
+    return keel::is_nan(v.real()) || keel::is_nan(v.imag());
+}
 inline f64 norm_scalar(f64 v) noexcept { return v * v; }
 inline f64 norm_scalar(c64 v) noexcept { return keel::norm(v); }
 inline f64 conj_scalar(f64 v) noexcept { return v; }
@@ -41,8 +44,7 @@ Array<Scalar> fillgaps_fwd_pass(ArrayRef<Scalar> col, usize maxlen, usize order,
             ++g_end;
         }
         const usize gap = g_end - k + 1;
-        const usize s_start =
-            (maxlen > 0 && (k - i_first) > maxlen) ? (k - maxlen) : i_first;
+        const usize s_start = (maxlen > 0 && (k - i_first) > maxlen) ? (k - maxlen) : i_first;
         const usize seg_len = k - s_start;
 
         Scalar mu{};
@@ -104,8 +106,8 @@ Array<Scalar> fillgaps_fwd_pass(ArrayRef<Scalar> col, usize maxlen, usize order,
             err *= keel::max(0.0, 1.0 - norm_scalar(km));
 
             if (order == 0) {
-                const f64 aic_m = as<f64>(seg_len) * keel::log(keel::max(err, 1e-300)) +
-                                  2.0 * as<f64>(m);
+                const f64 aic_m =
+                    as<f64>(seg_len) * keel::log(keel::max(err, 1e-300)) + 2.0 * as<f64>(m);
                 if (m == 1 || aic_m < best_aic) {
                     best_aic = aic_m;
                     best_p = m;
@@ -139,17 +141,17 @@ Array<Scalar> fillgaps_fwd_pass(ArrayRef<Scalar> col, usize maxlen, usize order,
 }
 
 template <typename Scalar>
-SignalStatus fillgaps_impl(ArrayRef<Scalar> x, usize maxlen, usize order, MutArrayRef<Scalar> out,
-                           Allocator* alloc) {
+Error fillgaps_impl(ArrayRef<Scalar> x, usize maxlen, usize order, MutArrayRef<Scalar> out,
+                    Allocator* alloc) {
     const usize n = x.size();
     if (out.size() < n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (maxlen > 0 && order > 0 && order >= maxlen) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (n == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
 
     usize i_first = n;
@@ -162,16 +164,17 @@ SignalStatus fillgaps_impl(ArrayRef<Scalar> x, usize maxlen, usize order, MutArr
     }
     if (i_first == n) {
         for (usize i = 0; i < n; ++i) out[i] = x[i];
-        return SignalStatus::kOk;
+        return Error::ok();
     }
 
-    const Array<Scalar> yf = fillgaps_fwd_pass(x, maxlen, order, alloc);
-    Array<Scalar> rev(n, Scalar{}, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const Array<Scalar> yf = fillgaps_fwd_pass(x, maxlen, order, scratch.allocator());
+    Array<Scalar> rev(n, Scalar{}, scratch.allocator());
     for (usize i = 0; i < n; ++i) {
         rev[i] = x[n - 1 - i];
     }
-    const Array<Scalar> yb_rev = fillgaps_fwd_pass(rev.as_ref(), maxlen, order, alloc);
-    Array<Scalar> yb(n, Scalar{}, alloc);
+    const Array<Scalar> yb_rev = fillgaps_fwd_pass(rev.as_ref(), maxlen, order, scratch.allocator());
+    Array<Scalar> yb(n, Scalar{}, scratch.allocator());
     for (usize i = 0; i < n; ++i) {
         yb[i] = yb_rev[n - 1 - i];
     }
@@ -197,10 +200,10 @@ SignalStatus fillgaps_impl(ArrayRef<Scalar> x, usize maxlen, usize order, MutArr
         }
         k = g_end + 1;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus gauss_jordan(f64* a, f64* b, i32 n, i32 m) noexcept {
+Error gauss_jordan(f64* a, f64* b, i32 n, i32 m) noexcept {
     for (i32 k = 0; k < n; ++k) {
         i32 piv = k;
         f64 max_abs = keel::abs(a[k * n + k]);
@@ -212,7 +215,7 @@ SignalStatus gauss_jordan(f64* a, f64* b, i32 n, i32 m) noexcept {
             }
         }
         if (max_abs < 1e-300) {
-            return SignalStatus::kSingular;
+            return ErrorCode::Singular;
         }
         if (piv != k) {
             for (i32 c = 0; c < n; ++c) keel::swap(a[k * n + c], a[piv * n + c]);
@@ -229,7 +232,7 @@ SignalStatus gauss_jordan(f64* a, f64* b, i32 n, i32 m) noexcept {
             for (i32 c = 0; c < m; ++c) b[r * m + c] -= f * b[k * m + c];
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 Array<f64> build_vandermonde(i32 order, i32 framelen, Allocator* alloc) {
@@ -250,34 +253,34 @@ Array<f64> build_vandermonde(i32 order, i32 framelen, Allocator* alloc) {
 
 } // namespace
 
-SignalStatus medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> out,
-                      Allocator* alloc) {
+Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> out, Allocator* alloc) {
     const usize n = x.size();
     if (out.size() < n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (n == 0) {
-        return SignalStatus::kOk;
+        return Error::ok();
     }
     if (k == 0) {
         const f64 nan = Limits<f64>::quiet_nan();
         for (usize i = 0; i < n; ++i) {
             out[i] = nan;
         }
-        return SignalStatus::kOk;
+        return Error::ok();
     }
 
-    Array<f64> src_copy(alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> src_copy(scratch.allocator());
     ArrayRef<f64> src = x;
     if (x.data() == out.data()) {
-        src_copy = Array<f64>::from(x, alloc);
+        src_copy = Array<f64>::from(x, scratch.allocator());
         src = src_copy.as_ref();
     }
 
     const usize left_half = k / 2;
     const usize right_half = k - 1 - left_half;
 
-    Array<f64> win(alloc);
+    Array<f64> win(scratch.allocator());
     win.reserve(k);
     usize nan_count = 0;
 
@@ -349,49 +352,52 @@ SignalStatus medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> o
         lo = new_lo;
         out[i] = compute_median();
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus fillgaps(ArrayRef<f64> x, usize maxlen, usize order, MutArrayRef<f64> out,
-                      Allocator* alloc) {
+Error fillgaps(ArrayRef<f64> x, usize maxlen, usize order, MutArrayRef<f64> out, Allocator* alloc) {
     return fillgaps_impl(x, maxlen, order, out, alloc);
 }
 
-SignalStatus fillgaps_c64(ArrayRef<c64> x, usize maxlen, usize order, MutArrayRef<c64> out,
-                          Allocator* alloc) {
+Error fillgaps(ArrayRef<c64> x, usize maxlen, usize order, MutArrayRef<c64> out, Allocator* alloc) {
     return fillgaps_impl(x, maxlen, order, out, alloc);
 }
 
-SignalStatus sgolay(i32 order, i32 framelen, MutArrayRef<f64> b_rowmajor,
-                    MutArrayRef<f64> g_rowmajor, ArrayRef<f64> weights, Allocator* alloc) {
+Error sgolay(i32 order, i32 framelen, MutMatRef<f64> b, MutMatRef<f64> g, Allocator* alloc) {
+    return sgolay(order, framelen, {}, b, g, alloc);
+}
+
+Error sgolay(i32 order, i32 framelen, ArrayRef<f64> weights, MutMatRef<f64> b, MutMatRef<f64> g,
+             Allocator* alloc) {
     if (framelen <= 0 || (framelen & 1) == 0 || order < 0 || order >= framelen) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n = as<usize>(framelen);
     const usize p = as<usize>(order + 1);
-    if (!b_rowmajor.empty() && b_rowmajor.size() < n * n) {
-        return SignalStatus::kInvalidArgument;
+    if (!b.empty() && (b.rows() != n || b.cols() != n)) {
+        return ErrorCode::InvalidArgument;
     }
-    if (!g_rowmajor.empty() && g_rowmajor.size() < n * p) {
-        return SignalStatus::kInvalidArgument;
+    if (!g.empty() && (g.rows() != n || g.cols() != p)) {
+        return ErrorCode::InvalidArgument;
     }
     if (!weights.empty()) {
         if (weights.size() != n) {
-            return SignalStatus::kInvalidArgument;
+            return ErrorCode::InvalidArgument;
         }
         for (usize i = 0; i < n; ++i) {
             if (!keel::is_finite(weights[i]) || !(weights[i] > 0.0)) {
-                return SignalStatus::kInvalidArgument;
+                return ErrorCode::InvalidArgument;
             }
         }
     }
 
-    const Array<f64> v = build_vandermonde(order, framelen, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const Array<f64> v = build_vandermonde(order, framelen, scratch.allocator());
     const bool has_w = !weights.empty();
 
-    if (!b_rowmajor.empty()) {
-        Array<f64> vtv(p * p, 0.0, alloc);
-        Array<f64> x_rhs(p * n, 0.0, alloc);
+    if (!b.empty()) {
+        Array<f64> vtv(p * p, 0.0, scratch.allocator());
+        Array<f64> x_rhs(p * n, 0.0, scratch.allocator());
         for (usize k = 0; k < p; ++k) {
             for (usize i = 0; i < n; ++i) {
                 x_rhs[k * n + i] = v[i * p + k] * (has_w ? weights[i] : 1.0);
@@ -406,23 +412,21 @@ SignalStatus sgolay(i32 order, i32 framelen, MutArrayRef<f64> b_rowmajor,
                 vtv[i * p + j] = s;
             }
         }
-        const SignalStatus st = gauss_jordan(vtv.data(), x_rhs.data(), order + 1, framelen);
-        if (st != SignalStatus::kOk) {
-            return st;
-        }
-        for (usize i = 0; i < n; ++i) {
-            for (usize j = 0; j < n; ++j) {
+        KEEL_TRY(gauss_jordan(vtv.data(), x_rhs.data(), order + 1, framelen));
+        f64* b_ptr = b.data();
+        for (usize j = 0; j < n; ++j) {
+            for (usize i = 0; i < n; ++i) {
                 f64 s = 0.0;
                 for (usize k = 0; k < p; ++k) {
                     s += v[i * p + k] * x_rhs[k * n + j];
                 }
-                b_rowmajor[i * n + j] = s;
+                b_ptr[j * n + i] = s;
             }
         }
     }
 
-    if (!g_rowmajor.empty()) {
-        Array<f64> vtv(p * p, 0.0, alloc);
+    if (!g.empty()) {
+        Array<f64> vtv(p * p, 0.0, scratch.allocator());
         for (usize i = 0; i < p; ++i) {
             for (usize j = 0; j < p; ++j) {
                 f64 s = 0.0;
@@ -432,54 +436,58 @@ SignalStatus sgolay(i32 order, i32 framelen, MutArrayRef<f64> b_rowmajor,
                 vtv[i * p + j] = s;
             }
         }
-        Array<f64> inv(p * p, 0.0, alloc);
+        Array<f64> inv(p * p, 0.0, scratch.allocator());
         for (usize i = 0; i < p; ++i) {
             inv[i * p + i] = 1.0;
         }
-        const SignalStatus st = gauss_jordan(vtv.data(), inv.data(), order + 1, order + 1);
-        if (st != SignalStatus::kOk) {
-            return st;
-        }
-        for (usize i = 0; i < n; ++i) {
-            for (usize j = 0; j < p; ++j) {
+        KEEL_TRY(gauss_jordan(vtv.data(), inv.data(), order + 1, order + 1));
+        f64* g_ptr = g.data();
+        for (usize j = 0; j < p; ++j) {
+            for (usize i = 0; i < n; ++i) {
                 f64 s = 0.0;
                 for (usize k = 0; k < p; ++k) {
                     s += v[i * p + k] * inv[k * p + j];
                 }
-                g_rowmajor[i * p + j] = s;
+                g_ptr[j * n + i] = s;
             }
         }
     }
 
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus sgolayfilt(ArrayRef<f64> x, i32 order, i32 framelen, MutArrayRef<f64> out,
-                        ArrayRef<f64> weights, Allocator* alloc) {
+Error sgolayfilt(ArrayRef<f64> x, i32 order, i32 framelen, MutArrayRef<f64> out, Allocator* alloc) {
+    return sgolayfilt(x, order, framelen, {}, out, alloc);
+}
+
+Error sgolayfilt(ArrayRef<f64> x, i32 order, i32 framelen, ArrayRef<f64> weights,
+                 MutArrayRef<f64> out, Allocator* alloc) {
     if (framelen <= 0 || (framelen & 1) == 0 || order < 0 || order >= framelen) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const usize n = x.size();
     const usize fl = as<usize>(framelen);
     if (n < fl || out.size() < n) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
-    Array<f64> b(fl * fl, 0.0, alloc);
-    const SignalStatus st = sgolay(order, framelen, b.as_mut_ref(), {}, weights, alloc);
-    if (st != SignalStatus::kOk) {
-        return st;
-    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> b(fl * fl, 0.0, scratch.allocator());
+    MutMatRef<f64> b_mat(b.as_mut_ref(), fl, fl);
+    KEEL_TRY(sgolay(order, framelen, weights, b_mat, {}, scratch.allocator()));
 
-    Array<f64> src_copy(alloc);
+    Array<f64> src_copy(scratch.allocator());
     ArrayRef<f64> src = x;
     if (x.data() == out.data()) {
-        src_copy = Array<f64>::from(x, alloc);
+        src_copy = Array<f64>::from(x, scratch.allocator());
         src = src_copy.as_ref();
     }
 
     const usize half = fl / 2;
-    const f64* b_center = b.data() + half * fl;
+    Array<f64> b_center(fl, 0.0, scratch.allocator());
+    for (usize k = 0; k < fl; ++k) {
+        b_center[k] = b_mat(half, k);
+    }
     for (usize i = half; i < n - half; ++i) {
         f64 s = 0.0;
         for (usize k = 0; k < fl; ++k) {
@@ -488,23 +496,21 @@ SignalStatus sgolayfilt(ArrayRef<f64> x, i32 order, i32 framelen, MutArrayRef<f6
         out[i] = s;
     }
     for (usize i = 0; i < half; ++i) {
-        const f64* b_row = b.data() + i * fl;
         f64 s = 0.0;
         for (usize k = 0; k < fl; ++k) {
-            s += b_row[k] * src[k];
+            s += b_mat(i, k) * src[k];
         }
         out[i] = s;
     }
     for (usize i = n - half; i < n; ++i) {
         const usize row_idx = fl - 1 - (n - 1 - i);
-        const f64* b_row = b.data() + row_idx * fl;
         f64 s = 0.0;
         for (usize k = 0; k < fl; ++k) {
-            s += b_row[k] * src[n - fl + k];
+            s += b_mat(row_idx, k) * src[n - fl + k];
         }
         out[i] = s;
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 } // namespace keel::signal

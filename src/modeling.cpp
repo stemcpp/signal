@@ -136,7 +136,7 @@ Array<f64> cov_matrix_forward_backward(ArrayRef<f64> x, i32 p, Allocator* alloc)
     return r;
 }
 
-void solve_ar_cov(ArrayRef<f64> r, i32 p, Array<f64>& a_out, f64& e_out, Allocator* alloc) {
+ArResult solve_ar_cov(ArrayRef<f64> r, i32 p, Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     const usize up = as<usize>(p);
     const usize dim = up + 1;
@@ -150,23 +150,24 @@ void solve_ar_cov(ArrayRef<f64> r, i32 p, Array<f64>& a_out, f64& e_out, Allocat
         b_vec[ui] = -r[(ui + 1) * dim + 0];
     }
     const Array<f64> a_tail = solve_linear_system(a_mat, b_vec, p, scratch.allocator());
-    a_out = Array<f64>(dim, 0.0, alloc);
-    a_out[0] = 1.0;
-    for (i32 k = 0; k < p; ++k) a_out[as<usize>(k + 1)] = a_tail[as<usize>(k)];
+    ArResult out{Array<f64>(dim, 0.0, alloc), 0.0};
+    out.a[0] = 1.0;
+    for (i32 k = 0; k < p; ++k) out.a[as<usize>(k + 1)] = a_tail[as<usize>(k)];
     f64 e = r[0];
-    for (i32 k = 1; k <= p; ++k) e += a_out[as<usize>(k)] * r[as<usize>(k)];
-    e_out = e;
+    for (i32 k = 1; k <= p; ++k) e += out.a[as<usize>(k)] * r[as<usize>(k)];
+    out.e = e;
+    return out;
 }
 
-SignalStatus invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, bool descending,
-                         TfResult& out, Allocator* alloc) {
+Result<TfResult> invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, bool descending,
+                             Allocator* alloc) {
     if (nb < 0 || na < 0 || h.size() != x.size()) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     const i32 k_cnt = as<i32>(h.size());
     const i32 nv = nb + 1 + na;
     if (k_cnt * 2 < nv) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -219,12 +220,12 @@ SignalStatus invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, bool 
     }
 
     const Array<f64> theta = solve_linear_system(ata, atb, nv, scratch.allocator());
-    out.b = Array<f64>(as<usize>(nb + 1), 0.0, alloc);
-    out.a = Array<f64>(as<usize>(na + 1), 0.0, alloc);
+    TfResult out{Array<f64>(as<usize>(nb + 1), 0.0, alloc),
+                 Array<f64>(as<usize>(na + 1), 0.0, alloc)};
     for (i32 i = 0; i <= nb; ++i) out.b[as<usize>(i)] = theta[as<usize>(i)];
     out.a[0] = 1.0;
     for (i32 j = 1; j <= na; ++j) out.a[as<usize>(j)] = theta[as<usize>(nb + j)];
-    return SignalStatus::kOk;
+    return out;
 }
 
 void jacobi_eig_sym(Array<f64>& a, Array<f64>& v, usize d) noexcept {
@@ -275,17 +276,16 @@ void jacobi_eig_sym(Array<f64>& a, Array<f64>& v, usize d) noexcept {
     }
 }
 
-SignalStatus pseudospectrum_impl(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, bool eig_weight,
-                                 MutArrayRef<f64> p_out, MutArrayRef<f64> f_out,
-                                 Allocator* alloc) {
+Error pseudospectrum_impl(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, bool eig_weight,
+                          MutArrayRef<f64> p_out, MutArrayRef<f64> f_out, Allocator* alloc) {
     if (x.empty() || !keel::is_finite(fs) || !(fs > 0.0)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
     if (p < 1) p = 1;
     if (nfft < 2) nfft = 256;
     const usize nf = as<usize>(nfft / 2 + 1);
     if (p_out.size() < nf || (!f_out.empty() && f_out.size() < nf)) {
-        return SignalStatus::kInvalidArgument;
+        return ErrorCode::InvalidArgument;
     }
 
     const i32 m = 2 * p;
@@ -293,8 +293,7 @@ SignalStatus pseudospectrum_impl(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, bool 
     const usize rows = x.size() + as<usize>(m - 1);
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> xc(rows * um, 0.0, scratch.allocator());
-    const SignalStatus st = corrmtx(x, m - 1, xc.as_mut_ref());
-    if (st != SignalStatus::kOk) return st;
+    KEEL_TRY(corrmtx(x, m - 1, MutMatRef<f64>(xc.as_mut_ref(), rows, um)));
 
     Array<f64> r_mat(um * um, 0.0, scratch.allocator());
     for (usize i = 0; i < um; ++i) {
@@ -342,15 +341,16 @@ SignalStatus pseudospectrum_impl(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, bool 
             f_out[k] = fs * as<f64>(k) * inv_nfft;
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
 } // namespace
 
-SignalStatus levinson(ArrayRef<f64> r, i32 order, LevinsonResult& out, Allocator* alloc) {
+Result<LevinsonResult> levinson(ArrayRef<f64> r, i32 order, Allocator* alloc) {
     i32 n = order;
     if (n < 0) n = as<i32>(r.size()) - 1;
     if (n < 0) n = 0;
+    LevinsonResult out{Array<f64>(alloc), 0.0, Array<f64>(alloc)};
     if (as<usize>(n + 1) <= r.size()) {
         levinson_core(r, n, out, alloc);
     } else {
@@ -359,18 +359,19 @@ SignalStatus levinson(ArrayRef<f64> r, i32 order, LevinsonResult& out, Allocator
         for (usize i = 0; i < r.size(); ++i) rpad[i] = r[i];
         levinson_core(rpad.as_ref(), n, out, alloc);
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus rlevinson(ArrayRef<f64> a, f64 efinal, RlevinsonResult& out, Allocator* alloc) {
-    if (a.empty()) return SignalStatus::kInvalidArgument;
-    if (!keel::is_finite(a[0]) || a[0] == 0.0) return SignalStatus::kZeroLeadingCoeff;
+Result<RlevinsonResult> rlevinson(ArrayRef<f64> a, f64 efinal, Allocator* alloc) {
+    if (a.empty() || !keel::is_finite(a[0]) || a[0] == 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
     const i32 p = as<i32>(a.size()) - 1;
-    out.r = Array<f64>(as<usize>(p + 1), 0.0, alloc);
-    out.k = Array<f64>(as<usize>(p), 0.0, alloc);
+    RlevinsonResult out{Array<f64>(as<usize>(p + 1), 0.0, alloc),
+                        Array<f64>(as<usize>(p), 0.0, alloc)};
     if (p == 0) {
         out.r[0] = efinal;
-        return SignalStatus::kOk;
+        return out;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -392,26 +393,31 @@ SignalStatus rlevinson(ArrayRef<f64> a, f64 efinal, RlevinsonResult& out, Alloca
         e /= denom;
     }
 
-    return rc2ac(out.k.as_ref(), e, out.r, alloc);
+    KEEL_TRY(rc2ac(out.k.as_ref(), e, out.r.as_mut_ref(), scratch.allocator()));
+    return out;
 }
 
-SignalStatus aryule(ArrayRef<f64> x, i32 order, LevinsonResult& out, Allocator* alloc) {
-    if (order < 0) return SignalStatus::kInvalidArgument;
+Result<LevinsonResult> aryule(ArrayRef<f64> x, i32 order, Allocator* alloc) {
+    if (order < 0) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     const Array<f64> r = biased_autocorr(x, order, scratch.allocator());
+    LevinsonResult out{Array<f64>(alloc), 0.0, Array<f64>(alloc)};
     levinson_core(r.as_ref(), order, out, alloc);
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus arburg(ArrayRef<f64> x, i32 order, LevinsonResult& out, Allocator* alloc) {
-    if (order < 0) return SignalStatus::kInvalidArgument;
+Result<LevinsonResult> arburg(ArrayRef<f64> x, i32 order, Allocator* alloc) {
+    if (order < 0) return ErrorCode::InvalidArgument;
     const usize n = x.size();
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> ef(x, scratch.allocator());
     Array<f64> eb(x, scratch.allocator());
-    out.a = Array<f64>(as<usize>(order + 1), 0.0, alloc);
+    LevinsonResult out{
+        Array<f64>(as<usize>(order + 1), 0.0, alloc),
+        0.0,
+        Array<f64>(as<usize>(order), 0.0, alloc),
+    };
     out.a[0] = 1.0;
-    out.k = Array<f64>(as<usize>(order), 0.0, alloc);
 
     f64 e = 0.0;
     for (usize i = 0; i < n; ++i) e += x[i] * x[i];
@@ -445,97 +451,104 @@ SignalStatus arburg(ArrayRef<f64> x, i32 order, LevinsonResult& out, Allocator* 
         e *= (1.0 - ki * ki);
     }
     out.e = e;
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus arcov(ArrayRef<f64> x, i32 order, Array<f64>& a_out, f64& e_out, Allocator* alloc) {
-    if (order < 0) return SignalStatus::kInvalidArgument;
+Result<ArResult> arcov(ArrayRef<f64> x, i32 order, Allocator* alloc) {
+    if (order < 0) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> r = cov_matrix_forward(x, order, scratch.allocator());
     const i32 n = as<i32>(x.size());
     const f64 norm = as<f64>(keel::max(n - order, i32{1}));
     for (usize i = 0; i < r.size(); ++i) r[i] /= norm;
-    solve_ar_cov(r.as_ref(), order, a_out, e_out, alloc);
-    return SignalStatus::kOk;
+    return solve_ar_cov(r.as_ref(), order, alloc);
 }
 
-SignalStatus armcov(ArrayRef<f64> x, i32 order, Array<f64>& a_out, f64& e_out, Allocator* alloc) {
-    if (order < 0) return SignalStatus::kInvalidArgument;
+Result<ArResult> armcov(ArrayRef<f64> x, i32 order, Allocator* alloc) {
+    if (order < 0) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> r = cov_matrix_forward_backward(x, order, scratch.allocator());
     const i32 n = as<i32>(x.size());
     const f64 norm = as<f64>(keel::max(2 * (n - order), i32{1}));
     for (usize i = 0; i < r.size(); ++i) r[i] /= norm;
-    solve_ar_cov(r.as_ref(), order, a_out, e_out, alloc);
-    return SignalStatus::kOk;
+    return solve_ar_cov(r.as_ref(), order, alloc);
 }
 
-SignalStatus schurrc(ArrayRef<f64> r, Array<f64>& k_out, Allocator* alloc) {
-    const i32 p = as<i32>(r.size()) - 1;
-    if (p <= 0) {
-        k_out = Array<f64>(alloc);
-        return SignalStatus::kOk;
+Error schurrc(ArrayRef<f64> r, MutArrayRef<f64> k_out, Allocator* alloc) {
+    const usize p = (r.size() > 1) ? (r.size() - 1) : 0;
+    if (k_out.size() < p) {
+        return ErrorCode::InvalidArgument;
     }
-    k_out = Array<f64>(as<usize>(p), 0.0, alloc);
+    if (p == 0) {
+        return Error::ok();
+    }
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> a_prev(as<usize>(p + 1), 0.0, scratch.allocator());
-    Array<f64> a_new(as<usize>(p + 1), 0.0, scratch.allocator());
+    Array<f64> a_prev(p + 1, 0.0, scratch.allocator());
+    Array<f64> a_new(p + 1, 0.0, scratch.allocator());
     a_prev[0] = 1.0;
     f64 e = r[0];
-    for (i32 i = 1; i <= p; ++i) {
-        f64 num = r[as<usize>(i)];
-        for (i32 j = 1; j < i; ++j) {
-            num += a_prev[as<usize>(j)] * r[as<usize>(i - j)];
+    for (usize i = 1; i <= p; ++i) {
+        f64 num = r[i];
+        for (usize j = 1; j < i; ++j) {
+            num += a_prev[j] * r[i - j];
         }
         const f64 ki = (e != 0.0) ? (-num / e) : 0.0;
-        k_out[as<usize>(i - 1)] = ki;
+        k_out[i - 1] = ki;
         a_new[0] = 1.0;
-        for (i32 j = 1; j < i; ++j) {
-            a_new[as<usize>(j)] = a_prev[as<usize>(j)] + ki * a_prev[as<usize>(i - j)];
+        for (usize j = 1; j < i; ++j) {
+            a_new[j] = a_prev[j] + ki * a_prev[i - j];
         }
-        a_new[as<usize>(i)] = ki;
-        for (i32 j = 0; j <= i; ++j) a_prev[as<usize>(j)] = a_new[as<usize>(j)];
+        a_new[i] = ki;
+        for (usize j = 0; j <= i; ++j) a_prev[j] = a_new[j];
         e *= (1.0 - ki * ki);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus rc2ac(ArrayRef<f64> k, f64 r0, Array<f64>& r_out, Allocator* alloc) {
-    const i32 p = as<i32>(k.size());
-    r_out = Array<f64>(as<usize>(p + 1), 0.0, alloc);
+Error rc2ac(ArrayRef<f64> k, f64 r0, MutArrayRef<f64> r_out, Allocator* alloc) {
+    const usize p = k.size();
+    if (r_out.size() < p + 1) {
+        return ErrorCode::InvalidArgument;
+    }
     r_out[0] = r0;
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> a(as<usize>(p + 1), 0.0, scratch.allocator());
-    Array<f64> a_new(as<usize>(p + 1), 0.0, scratch.allocator());
+    Array<f64> a(p + 1, 0.0, scratch.allocator());
+    Array<f64> a_new(p + 1, 0.0, scratch.allocator());
     a[0] = 1.0;
     f64 e = r0;
-    for (i32 i = 1; i <= p; ++i) {
-        const f64 ki = k[as<usize>(i - 1)];
+    for (usize i = 1; i <= p; ++i) {
+        const f64 ki = k[i - 1];
         f64 s = 0.0;
-        for (i32 j = 1; j < i; ++j) s += a[as<usize>(j)] * r_out[as<usize>(i - j)];
-        r_out[as<usize>(i)] = -ki * e - s;
+        for (usize j = 1; j < i; ++j) s += a[j] * r_out[i - j];
+        r_out[i] = -ki * e - s;
         a_new[0] = 1.0;
-        for (i32 j = 1; j < i; ++j) {
-            a_new[as<usize>(j)] = a[as<usize>(j)] + ki * a[as<usize>(i - j)];
+        for (usize j = 1; j < i; ++j) {
+            a_new[j] = a[j] + ki * a[i - j];
         }
-        a_new[as<usize>(i)] = ki;
-        for (i32 j = 0; j <= i; ++j) a[as<usize>(j)] = a_new[as<usize>(j)];
+        a_new[i] = ki;
+        for (usize j = 0; j <= i; ++j) a[j] = a_new[j];
         e *= (1.0 - ki * ki);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus poly2rc(ArrayRef<f64> a, f64 efinal, Array<f64>& k_out, f64& r0_out,
-                     Allocator* alloc) {
-    if (a.empty()) return SignalStatus::kInvalidArgument;
-    if (!keel::is_finite(a[0]) || a[0] == 0.0) return SignalStatus::kZeroLeadingCoeff;
-    const i32 p = as<i32>(a.size()) - 1;
-    k_out = Array<f64>(as<usize>(p), 0.0, alloc);
+Result<f64> poly2rc(ArrayRef<f64> a, f64 efinal, MutArrayRef<f64> k_out, Allocator* alloc) {
+    if (a.empty() || !keel::is_finite(a[0]) || a[0] == 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize p = a.size() - 1;
+    if (k_out.size() < p) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (p == 0) {
+        return efinal;
+    }
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> cur(a.size(), 0.0, scratch.allocator());
     const f64 inv_a0 = 1.0 / a[0];
     for (usize i = 0; i < a.size(); ++i) cur[i] = a[i] * inv_a0;
-    for (i32 i = p; i >= 1; --i) {
+    for (usize i = 0; i < p; ++i) k_out[i] = 0.0;
+    for (i32 i = as<i32>(p); i >= 1; --i) {
         const f64 ki = cur[as<usize>(i)];
         k_out[as<usize>(i - 1)] = ki;
         const f64 denom = 1.0 - ki * ki;
@@ -548,41 +561,41 @@ SignalStatus poly2rc(ArrayRef<f64> a, f64 efinal, Array<f64>& k_out, f64& r0_out
         cur = keel::move(prev);
     }
     f64 prod = 1.0;
-    for (usize i = 0; i < k_out.size(); ++i) prod *= (1.0 - k_out[i] * k_out[i]);
-    r0_out = (prod != 0.0) ? (efinal / prod) : 0.0;
-    return SignalStatus::kOk;
+    for (usize i = 0; i < p; ++i) prod *= (1.0 - k_out[i] * k_out[i]);
+    return (prod != 0.0) ? (efinal / prod) : 0.0;
 }
 
-SignalStatus rc2poly(ArrayRef<f64> k, f64 r0, Array<f64>& a_out, f64& efinal_out,
-                     Allocator* alloc) {
-    const i32 p = as<i32>(k.size());
-    a_out = Array<f64>(as<usize>(p + 1), 0.0, alloc);
+Result<f64> rc2poly(ArrayRef<f64> k, f64 r0, MutArrayRef<f64> a_out, Allocator* alloc) {
+    const usize p = k.size();
+    if (a_out.size() < p + 1) {
+        return ErrorCode::InvalidArgument;
+    }
     a_out[0] = 1.0;
+    for (usize i = 1; i <= p; ++i) a_out[i] = 0.0;
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> a_new(as<usize>(p + 1), 0.0, scratch.allocator());
-    for (i32 i = 1; i <= p; ++i) {
-        const f64 ki = k[as<usize>(i - 1)];
+    Array<f64> a_new(p + 1, 0.0, scratch.allocator());
+    for (usize i = 1; i <= p; ++i) {
+        const f64 ki = k[i - 1];
         a_new[0] = 1.0;
-        for (i32 j = 1; j < i; ++j) {
-            a_new[as<usize>(j)] = a_out[as<usize>(j)] + ki * a_out[as<usize>(i - j)];
+        for (usize j = 1; j < i; ++j) {
+            a_new[j] = a_out[j] + ki * a_out[i - j];
         }
-        a_new[as<usize>(i)] = ki;
-        for (i32 j = 0; j <= i; ++j) a_out[as<usize>(j)] = a_new[as<usize>(j)];
+        a_new[i] = ki;
+        for (usize j = 0; j <= i; ++j) a_out[j] = a_new[j];
     }
     f64 prod = 1.0;
-    for (usize i = 0; i < k.size(); ++i) prod *= (1.0 - k[i] * k[i]);
-    efinal_out = r0 * prod;
-    return SignalStatus::kOk;
+    for (usize i = 0; i < p; ++i) prod *= (1.0 - k[i] * k[i]);
+    return r0 * prod;
 }
 
-SignalStatus is2rc(ArrayRef<f64> is_in, MutArrayRef<f64> k_out) noexcept {
-    if (k_out.size() < is_in.size()) return SignalStatus::kInvalidArgument;
+Error is2rc(ArrayRef<f64> is_in, MutArrayRef<f64> k_out) noexcept {
+    if (k_out.size() < is_in.size()) return ErrorCode::InvalidArgument;
     for (usize i = 0; i < is_in.size(); ++i) k_out[i] = keel::sin(kHalfPi * is_in[i]);
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus rc2is(ArrayRef<f64> k, MutArrayRef<f64> is_out) noexcept {
-    if (is_out.size() < k.size()) return SignalStatus::kInvalidArgument;
+Error rc2is(ArrayRef<f64> k, MutArrayRef<f64> is_out) noexcept {
+    if (is_out.size() < k.size()) return ErrorCode::InvalidArgument;
     constexpr f64 kTwoOverPi = 2.0 / kPi;
     for (usize i = 0; i < k.size(); ++i) {
         if (keel::is_nan(k[i])) {
@@ -592,19 +605,19 @@ SignalStatus rc2is(ArrayRef<f64> k, MutArrayRef<f64> is_out) noexcept {
         const f64 c = keel::max(-1.0, keel::min(1.0, k[i]));
         is_out[i] = kTwoOverPi * keel::asin(c);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus lar2rc(ArrayRef<f64> g, MutArrayRef<f64> k_out) noexcept {
-    if (k_out.size() < g.size()) return SignalStatus::kInvalidArgument;
+Error lar2rc(ArrayRef<f64> g, MutArrayRef<f64> k_out) noexcept {
+    if (k_out.size() < g.size()) return ErrorCode::InvalidArgument;
     for (usize i = 0; i < g.size(); ++i) {
         k_out[i] = keel::tanh(0.5 * g[i]);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus rc2lar(ArrayRef<f64> k, MutArrayRef<f64> g_out) noexcept {
-    if (g_out.size() < k.size()) return SignalStatus::kInvalidArgument;
+Error rc2lar(ArrayRef<f64> k, MutArrayRef<f64> g_out) noexcept {
+    if (g_out.size() < k.size()) return ErrorCode::InvalidArgument;
     for (usize i = 0; i < k.size(); ++i) {
         const f64 ki = k[i];
         if (keel::is_nan(ki)) {
@@ -617,17 +630,16 @@ SignalStatus rc2lar(ArrayRef<f64> k, MutArrayRef<f64> g_out) noexcept {
             g_out[i] = keel::log((1.0 + ki) / (1.0 - ki));
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus prony(ArrayRef<f64> h, i32 nb, i32 na, TfResult& out, Allocator* alloc) {
-    if (nb < 0 || na < 0) return SignalStatus::kInvalidArgument;
+Result<TfResult> prony(ArrayRef<f64> h, i32 nb, i32 na, Allocator* alloc) {
+    if (nb < 0 || na < 0) return ErrorCode::InvalidArgument;
     const i32 n = as<i32>(h.size());
     if (na == 0) {
-        out.b = Array<f64>(as<usize>(nb + 1), 0.0, alloc);
+        TfResult out{Array<f64>(as<usize>(nb + 1), 0.0, alloc), Array<f64>(1, 1.0, alloc)};
         for (i32 i = 0; i <= nb && i < n; ++i) out.b[as<usize>(i)] = h[as<usize>(i)];
-        out.a = Array<f64>(1, 1.0, alloc);
-        return SignalStatus::kOk;
+        return out;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
@@ -664,11 +676,10 @@ SignalStatus prony(ArrayRef<f64> h, i32 nb, i32 na, TfResult& out, Allocator* al
     }
 
     const Array<f64> a_tail = solve_linear_system(mtm, mtb, na, scratch.allocator());
-    out.a = Array<f64>(una + 1, 0.0, alloc);
+    TfResult out{Array<f64>(as<usize>(nb + 1), 0.0, alloc), Array<f64>(una + 1, 0.0, alloc)};
     out.a[0] = 1.0;
     for (i32 k = 0; k < na; ++k) out.a[as<usize>(k + 1)] = a_tail[as<usize>(k)];
 
-    out.b = Array<f64>(as<usize>(nb + 1), 0.0, alloc);
     for (i32 i = 0; i <= nb; ++i) {
         f64 s = 0.0;
         const i32 lim = keel::min(i, na);
@@ -677,20 +688,20 @@ SignalStatus prony(ArrayRef<f64> h, i32 nb, i32 na, TfResult& out, Allocator* al
         }
         out.b[as<usize>(i)] = s;
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus stmcb(ArrayRef<f64> y, ArrayRef<f64> x_opt, i32 nb, i32 na, i32 niter,
-                   ArrayRef<f64> ai_opt, TfResult& out, Allocator* alloc) {
-    if (nb < 0 || na < 0) return SignalStatus::kInvalidArgument;
+Result<TfResult> stmcb(ArrayRef<f64> y, ArrayRef<f64> x_opt, i32 nb, i32 na, i32 niter,
+                       ArrayRef<f64> ai_opt, Allocator* alloc) {
+    if (nb < 0 || na < 0) return ErrorCode::InvalidArgument;
     const i32 n = as<i32>(y.size());
-    if (!x_opt.empty() && x_opt.size() != y.size()) return SignalStatus::kInvalidArgument;
+    if (!x_opt.empty() && x_opt.size() != y.size()) return ErrorCode::InvalidArgument;
     if (!ai_opt.empty()) {
         if (ai_opt.size() != as<usize>(na + 1) && ai_opt.size() != as<usize>(na)) {
-            return SignalStatus::kInvalidArgument;
+            return ErrorCode::InvalidArgument;
         }
         if (ai_opt.size() == as<usize>(na + 1) && ai_opt[0] == 0.0) {
-            return SignalStatus::kZeroLeadingCoeff;
+            return ErrorCode::InvalidArgument;
         }
     }
     if (niter < 1) niter = 5;
@@ -703,14 +714,13 @@ SignalStatus stmcb(ArrayRef<f64> y, ArrayRef<f64> x_opt, i32 nb, i32 na, i32 nit
         xv[0] = 1.0;
     }
 
-    out.b = Array<f64>(as<usize>(nb + 1), 0.0, alloc);
-    out.a = Array<f64>(as<usize>(na + 1), 0.0, alloc);
+    TfResult out{Array<f64>(as<usize>(nb + 1), 0.0, alloc),
+                 Array<f64>(as<usize>(na + 1), 0.0, alloc)};
     out.a[0] = 1.0;
 
     if (ai_opt.empty()) {
-        TfResult init;
-        const SignalStatus st = prony(y, x_opt.empty() ? nb : 0, na, init, scratch.allocator());
-        if (st != SignalStatus::kOk) return st;
+        KEEL_TRY_ASSIGN(const TfResult init,
+                        prony(y, x_opt.empty() ? nb : 0, na, scratch.allocator()));
         for (usize k = 0; k < init.b.size() && k < out.b.size(); ++k) out.b[k] = init.b[k];
         for (usize k = 0; k < init.a.size() && k < out.a.size(); ++k) out.a[k] = init.a[k];
         out.a[0] = 1.0;
@@ -767,71 +777,90 @@ SignalStatus stmcb(ArrayRef<f64> y, ArrayRef<f64> x_opt, i32 nb, i32 na, i32 nit
         for (i32 k = 0; k <= nb; ++k) out.b[as<usize>(k)] = c[as<usize>(k)];
         for (i32 k = 0; k < na; ++k) out.a[as<usize>(k + 1)] = c[as<usize>(nb + 1 + k)];
     }
-    return SignalStatus::kOk;
+    return out;
 }
 
-SignalStatus corrmtx(ArrayRef<f64> x, i32 m, MutArrayRef<f64> out_col_major) noexcept {
-    if (m < 0) return SignalStatus::kInvalidArgument;
+Error corrmtx(ArrayRef<f64> x, i32 m, MutMatRef<f64> out) noexcept {
+    if (m < 0) return ErrorCode::InvalidArgument;
     const i32 n = as<i32>(x.size());
     const usize rows = as<usize>(n) + as<usize>(m);
     const usize cols = as<usize>(m) + 1;
-    if (out_col_major.size() / cols < rows) return SignalStatus::kInvalidArgument;
-    for (usize k = 0; k < rows * cols; ++k) out_col_major[k] = 0.0;
+    if (rows == 0) return Error::ok();
+    if (out.rows() != rows || out.cols() != cols) return ErrorCode::InvalidArgument;
+    f64* out_ptr = out.data();
+    for (usize k = 0; k < rows * cols; ++k) out_ptr[k] = 0.0;
     for (usize j = 0; j < cols; ++j) {
         for (usize i = 0; i < rows; ++i) {
             const i32 idx = as<i32>(i) - as<i32>(j);
             if (idx >= 0 && idx < n) {
-                out_col_major[j * rows + i] = x[as<usize>(idx)];
+                out_ptr[j * rows + i] = x[as<usize>(idx)];
             }
         }
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus poly2lsf(ArrayRef<f64> a, Array<f64>& lsf_out, Allocator* alloc) {
-    const i32 n = as<i32>(a.size()) - 1;
-    lsf_out = Array<f64>(alloc);
-    if (n <= 0) return SignalStatus::kOk;
+Error poly2lsf(ArrayRef<f64> a, MutArrayRef<f64> lsf_out, Allocator* alloc) {
+    if (a.empty() || !keel::is_finite(a[0]) || a[0] == 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = a.size() - 1;
+    if (lsf_out.size() < n) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (n == 0) return Error::ok();
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> p_poly(as<usize>(n + 2), 0.0, scratch.allocator());
-    Array<f64> q_poly(as<usize>(n + 2), 0.0, scratch.allocator());
-    for (i32 i = 0; i <= n; ++i) {
-        p_poly[as<usize>(i)] = a[as<usize>(i)];
-        q_poly[as<usize>(i)] = a[as<usize>(i)];
+    const f64 inv_a0 = 1.0 / a[0];
+    Array<f64> p_poly(n + 2, 0.0, scratch.allocator());
+    Array<f64> q_poly(n + 2, 0.0, scratch.allocator());
+    for (usize i = 0; i <= n; ++i) {
+        const f64 ai = a[i] * inv_a0;
+        p_poly[i] = ai;
+        q_poly[i] = ai;
     }
-    for (i32 i = 1; i <= n + 1; ++i) {
-        const f64 rev = a[as<usize>(n + 1 - i)];
-        p_poly[as<usize>(i)] += rev;
-        q_poly[as<usize>(i)] -= rev;
+    for (usize i = 1; i <= n + 1; ++i) {
+        const f64 rev = a[n + 1 - i] * inv_a0;
+        p_poly[i] += rev;
+        q_poly[i] -= rev;
     }
 
+    Array<f64> lsf_tmp(scratch.allocator());
+    lsf_tmp.reserve(n);
     const ArrayRef<f64> polys[2] = {p_poly.as_ref(), q_poly.as_ref()};
     for (usize pi = 0; pi < 2; ++pi) {
         const Array<c64> rts = keel::poly::roots(polys[pi], scratch.allocator());
         for (usize i = 0; i < rts.size(); ++i) {
             const f64 ang = keel::atan2(rts[i].imag(), rts[i].real());
             if (ang > 1e-9 && ang < kPi - 1e-9) {
-                lsf_out.push_back(ang);
+                lsf_tmp.push_back(ang);
             }
         }
     }
-    keel::sort(lsf_out);
-    if (as<i32>(lsf_out.size()) > n) lsf_out.resize(as<usize>(n));
-    return SignalStatus::kOk;
+    if (lsf_tmp.size() < n) {
+        return ErrorCode::InvalidArgument;
+    }
+    keel::sort(lsf_tmp);
+    for (usize i = 0; i < n; ++i) {
+        lsf_out[i] = lsf_tmp[i];
+    }
+    return Error::ok();
 }
 
-SignalStatus lsf2poly(ArrayRef<f64> lsf, Array<f64>& a_out, Allocator* alloc) {
-    const i32 m = as<i32>(lsf.size());
+Error lsf2poly(ArrayRef<f64> lsf, MutArrayRef<f64> a_out, Allocator* alloc) {
+    const usize m = lsf.size();
+    if (a_out.size() < m + 1) {
+        return ErrorCode::InvalidArgument;
+    }
     if (m == 0) {
-        a_out = Array<f64>(1, 1.0, alloc);
-        return SignalStatus::kOk;
+        a_out[0] = 1.0;
+        return Error::ok();
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> p_poly(scratch.allocator());
     Array<f64> q_poly(scratch.allocator());
-    if (m % 2 == 1) {
+    if ((m % 2) == 1) {
         p_poly.push_back(1.0);
         q_poly.push_back(1.0);
         q_poly.push_back(0.0);
@@ -842,47 +871,44 @@ SignalStatus lsf2poly(ArrayRef<f64> lsf, Array<f64>& a_out, Allocator* alloc) {
         q_poly.push_back(1.0);
         q_poly.push_back(-1.0);
     }
-    for (i32 i = 0; i < m; ++i) {
-        const f64 quad[3] = {1.0, -2.0 * keel::cos(lsf[as<usize>(i)]), 1.0};
-        if (i % 2 == 0) {
+    for (usize i = 0; i < m; ++i) {
+        const f64 quad[3] = {1.0, -2.0 * keel::cos(lsf[i]), 1.0};
+        if ((i % 2) == 0) {
             p_poly = keel::poly::mul(p_poly.as_ref(), ArrayRef<f64>(quad, 3), scratch.allocator());
         } else {
             q_poly = keel::poly::mul(q_poly.as_ref(), ArrayRef<f64>(quad, 3), scratch.allocator());
         }
     }
-    const usize out_len = (p_poly.size() > 1) ? (p_poly.size() - 1) : p_poly.size();
-    a_out = Array<f64>(out_len, 0.0, alloc);
+    const usize out_len = m + 1;
     for (usize i = 0; i < out_len; ++i) {
         a_out[i] = 0.5 * (p_poly[i] + q_poly[i]);
     }
-    return SignalStatus::kOk;
+    return Error::ok();
 }
 
-SignalStatus invfreqs(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, TfResult& out,
-                      Allocator* alloc) {
-    if (h.size() != w.size()) return SignalStatus::kInvalidArgument;
+Result<TfResult> invfreqs(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, Allocator* alloc) {
+    if (h.size() != w.size()) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> x(w.size(), c64(0.0, 0.0), scratch.allocator());
     for (usize k = 0; k < w.size(); ++k) x[k] = c64(0.0, w[k]);
-    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/true, out, alloc);
+    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/true, alloc);
 }
 
-SignalStatus invfreqz(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, TfResult& out,
-                      Allocator* alloc) {
-    if (h.size() != w.size()) return SignalStatus::kInvalidArgument;
+Result<TfResult> invfreqz(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, Allocator* alloc) {
+    if (h.size() != w.size()) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> x(w.size(), c64(0.0, 0.0), scratch.allocator());
     for (usize k = 0; k < w.size(); ++k) x[k] = c64(keel::cos(-w[k]), keel::sin(-w[k]));
-    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/false, out, alloc);
+    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/false, alloc);
 }
 
-SignalStatus pmusic(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
-                    MutArrayRef<f64> f_out, Allocator* alloc) {
+Error pmusic(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
+             MutArrayRef<f64> f_out, Allocator* alloc) {
     return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/false, p_out, f_out, alloc);
 }
 
-SignalStatus peig(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
-                  MutArrayRef<f64> f_out, Allocator* alloc) {
+Error peig(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
+           MutArrayRef<f64> f_out, Allocator* alloc) {
     return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/true, p_out, f_out, alloc);
 }
 
