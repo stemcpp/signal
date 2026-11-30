@@ -114,7 +114,7 @@ Error compute_psd_kaiser(ArrayRef<f64> x, f64 fs, PsdPair& out, Allocator* alloc
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> win(n, 0.0, scratch.allocator());
-    kaiser(38.0, win.as_mut_ref());
+    KEEL_TRY(kaiser(38.0, win.as_mut_ref()));
     const usize nfft = next_pow2_min256(n);
     const usize nbins = nfft / 2 + 1;
     out.pxx = Array<f64>(nbins, 0.0, alloc);
@@ -224,7 +224,7 @@ f64 kaiser_enbw_factor(f64 beta, Allocator* scratch_alloc) {
     if (beta <= 0.0) return 1.0;
     constexpr usize kRefLen = 1000;
     Array<f64> w(kRefLen, 0.0, scratch_alloc);
-    kaiser(beta, w.as_mut_ref());
+    (void)kaiser(beta, w.as_mut_ref());
     f64 sum_w = 0.0;
     f64 sum_w2 = 0.0;
     for (usize i = 0; i < kRefLen; ++i) {
@@ -241,7 +241,7 @@ Array<f64> normalized_kaiser(usize len, f64 beta, Allocator* alloc) {
         out[0] = 1.0;
         return out;
     }
-    kaiser(beta, out.as_mut_ref());
+    (void)kaiser(beta, out.as_mut_ref());
     f64 sum_w = 0.0;
     for (usize i = 0; i < len; ++i) sum_w += out[i];
     const f64 inv = (sum_w > 0.0) ? (1.0 / sum_w) : (1.0 / as<f64>(len));
@@ -542,7 +542,7 @@ Result<ObwResult> obw_time(ArrayRef<f64> x, f64 fs, f64 pct, Allocator* alloc) {
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> xf(n, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::fft_1d_real(x, xf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_real(x, xf.as_mut_ref(), scratch.allocator()));
     const usize n_out = n / 2 + 1;
     const f64 fs_hz = (fs > 0.0) ? fs : kTau;
     const f64 df = fs_hz / as<f64>(n);
@@ -731,7 +731,7 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     const f64 fs_eff = (fs > 0.0) ? fs : 1.0;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> w(n, 0.0, scratch.allocator());
-    kaiser(38.0, w.as_mut_ref());
+    KEEL_TRY(kaiser(38.0, w.as_mut_ref()));
     f64 sum_w = 0.0;
     f64 sum_w2 = 0.0;
     Array<f64> xw(n, 0.0, scratch.allocator());
@@ -742,7 +742,7 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     }
     const f64 rbw = (sum_w > 0.0) ? (fs_eff * sum_w2 / (sum_w * sum_w)) : 0.0;
     Array<c64> xf(n, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::fft_1d_real(xw.as_ref(), xf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_real(xw.as_ref(), xf.as_mut_ref(), scratch.allocator()));
     const usize n_bins = n / 2 + 1;
     const f64 df = fs_eff / as<f64>(n);
     Array<f64> pxx(n_bins, 0.0, scratch.allocator());
@@ -925,7 +925,7 @@ Result<EnvSpectrumResult> envspectrum(ArrayRef<f64> x, f64 fs, Allocator* alloc)
     for (usize i = 0; i < n; ++i) env[i] -= mean;
 
     Array<c64> z(n, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::fft_1d_real(env.as_ref(), z.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_real(env.as_ref(), z.as_mut_ref(), scratch.allocator()));
     const usize n_one = n / 2 + 1;
 
     EnvSpectrumResult out{Array<f64>(n_one, 0.0, alloc), Array<f64>(n_one, 0.0, alloc)};

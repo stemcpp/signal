@@ -566,7 +566,7 @@ Result<ZpkResult> besselap(i32 n, Allocator* alloc) {
     for (usize i = 0; i <= as<usize>(n); ++i) {
         desc[i] = bm1[as<usize>(n) - i];
     }
-    Array<c64> poles = keel::poly::roots(desc.as_ref(), scratch.allocator());
+    KEEL_TRY_ASSIGN(Array<c64> poles, keel::poly::roots(desc.as_ref(), scratch.allocator()));
     const f64 scale = keel::pow(bm1[0], -1.0 / as<f64>(n));
     for (usize i = 0; i < poles.size(); ++i) {
         poles[i] *= scale;
@@ -818,7 +818,7 @@ Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, Allocator* a
     ArenaTemp scratch = keel::get_scratch(alloc);
     Allocator* s_alloc = scratch.allocator();
 
-    const Array<c64> pv = keel::poly::roots(a, s_alloc);
+    KEEL_TRY_ASSIGN(const Array<c64> pv, keel::poly::roots(a, s_alloc));
     if (as<i32>(pv.size()) != n) {
         return ErrorCode::InvalidArgument;
     }

@@ -285,7 +285,8 @@ Error fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
     for (i32 k = 0; k <= npt; ++k) spec[as<usize>(k)] = h_half[as<usize>(k)];
     for (i32 k = 1; k < npt; ++k) spec[as<usize>(npt + k)] = conj(h_half[as<usize>(npt - k)]);
 
-    fft::ifft_1d_inplace(spec.as_mut_ref());
+    KEEL_TRY(fft::ifft_1d_inplace(spec.as_mut_ref(), fft::FftNormalization::Backward,
+                                  scratch.allocator()));
 
     for (i32 k = 0; k < nn; ++k) {
         const f64 w = window.empty()

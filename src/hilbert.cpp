@@ -15,10 +15,8 @@ Error hilbert(ArrayRef<f64> x, MutArrayRef<c64> out, Allocator* alloc) {
     if (n == 0) {
         return Error::ok();
     }
-    (void)alloc;
-
     MutArrayRef<c64> buf = out.slice(0, n);
-    keel::fft::fft_1d_real(x, buf);
+    KEEL_TRY(keel::fft::fft_1d_real(x, buf, alloc));
 
     for (usize i = 1; i < (n + 1) / 2; ++i) {
         buf[i] *= 2.0;
@@ -27,7 +25,7 @@ Error hilbert(ArrayRef<f64> x, MutArrayRef<c64> out, Allocator* alloc) {
         buf[i] = c64(0.0, 0.0);
     }
 
-    keel::fft::ifft_1d_inplace(buf);
+    KEEL_TRY(keel::fft::ifft_1d_inplace(buf, keel::fft::FftNormalization::Backward, alloc));
     return Error::ok();
 }
 
@@ -87,7 +85,7 @@ Error envelope_fir(ArrayRef<f64> x, usize n_taps, MutArrayRef<f64> upper, MutArr
     }
 
     Array<f64> kw(n_taps, 0.0, scratch.allocator());
-    kaiser(8.0, kw.as_mut_ref());
+    KEEL_TRY(kaiser(8.0, kw.as_mut_ref()));
 
     Array<c64> filt(n_taps, c64(0.0, 0.0), scratch.allocator());
     f64 norm_re = 0.0;

@@ -126,19 +126,19 @@ void triang(MutArrayRef<f64> out) noexcept {
     }
 }
 
-void kaiser(f64 beta, MutArrayRef<f64> out) noexcept {
+Error kaiser(f64 beta, MutArrayRef<f64> out) noexcept {
+    if (!keel::is_finite(beta) || beta < 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
     const usize n = out.size();
-    if (n == 0) return;
-    if (!keel::is_finite(beta)) {
-        const f64 nan = Limits<f64>::quiet_nan();
-        for (usize i = 0; i < n; ++i) out[i] = nan;
-        return;
+    if (n == 0) {
+        return Error::ok();
     }
     if (n == 1) {
         out[0] = 1.0;
-        return;
+        return Error::ok();
     }
-    const f64 ab = keel::abs(beta);
+    const f64 ab = beta;
     const f64 denom_s = bessel_i0_scaled(ab);
     const f64 nm1 = as<f64>(n - 1);
     for (usize i = 0; i < n; ++i) {
@@ -147,27 +147,28 @@ void kaiser(f64 beta, MutArrayRef<f64> out) noexcept {
         const f64 arg = ab * keel::sqrt(inside > 0.0 ? inside : 0.0);
         out[i] = (bessel_i0_scaled(arg) / denom_s) * keel::exp(arg - ab);
     }
+    return Error::ok();
 }
 
-void tukeywin(f64 r, MutArrayRef<f64> out) noexcept {
+Error tukeywin(f64 r, MutArrayRef<f64> out) noexcept {
+    if (!keel::is_finite(r)) {
+        return ErrorCode::InvalidArgument;
+    }
     const usize n = out.size();
-    if (n == 0) return;
-    if (keel::is_nan(r)) {
-        const f64 nan = Limits<f64>::quiet_nan();
-        for (usize i = 0; i < n; ++i) out[i] = nan;
-        return;
+    if (n == 0) {
+        return Error::ok();
     }
     if (r < 0.0) r = 0.0;
     if (r > 1.0) r = 1.0;
     if (n == 1) {
         out[0] = 1.0;
-        return;
+        return Error::ok();
     }
     if (r == 0.0) {
         for (usize i = 0; i < n; ++i) {
             out[i] = 1.0;
         }
-        return;
+        return Error::ok();
     }
     const f64 nm1 = as<f64>(n - 1);
     const f64 t_edge = r * nm1 * 0.5;
@@ -181,6 +182,7 @@ void tukeywin(f64 r, MutArrayRef<f64> out) noexcept {
             out[i] = 1.0;
         }
     }
+    return Error::ok();
 }
 
 void flattopwin(MutArrayRef<f64> out) noexcept {

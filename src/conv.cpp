@@ -102,10 +102,10 @@ Error conv_1d_auto(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out, Alloc
     for (usize i = 0; i < nb; ++i) bp[i] = b[i];
     Array<c64> af(nhalf, c64(0.0, 0.0), scratch.allocator());
     Array<c64> bf(nhalf, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::rfft_1d(ap.as_ref(), af.as_mut_ref());
-    keel::fft::rfft_1d(bp.as_ref(), bf.as_mut_ref());
+    KEEL_TRY(keel::fft::rfft_1d(ap.as_ref(), af.as_mut_ref(), scratch.allocator()));
+    KEEL_TRY(keel::fft::rfft_1d(bp.as_ref(), bf.as_mut_ref(), scratch.allocator()));
     for (usize k = 0; k < nhalf; ++k) af[k] *= bf[k];
-    keel::fft::irfft_1d(af.as_ref(), ap.as_mut_ref(), nfft);
+    KEEL_TRY(keel::fft::irfft_1d(af.as_ref(), nfft, ap.as_mut_ref(), scratch.allocator()));
     for (usize i = 0; i < nc; ++i) out[i] = ap[i];
     return Error::ok();
 }
@@ -134,10 +134,10 @@ Error cconv(ArrayRef<f64> x, ArrayRef<f64> y, usize n, MutArrayRef<f64> out, All
         for (usize i = 0; i < ny; ++i) yp[i] = y[i];
         Array<c64> xf(nhalf, c64(0.0, 0.0), scratch.allocator());
         Array<c64> yf(nhalf, c64(0.0, 0.0), scratch.allocator());
-        keel::fft::rfft_1d(xp.as_ref(), xf.as_mut_ref());
-        keel::fft::rfft_1d(yp.as_ref(), yf.as_mut_ref());
+        KEEL_TRY(keel::fft::rfft_1d(xp.as_ref(), xf.as_mut_ref(), scratch.allocator()));
+        KEEL_TRY(keel::fft::rfft_1d(yp.as_ref(), yf.as_mut_ref(), scratch.allocator()));
         for (usize k = 0; k < nhalf; ++k) xf[k] *= yf[k];
-        keel::fft::irfft_1d(xf.as_ref(), xp.as_mut_ref(), nfft);
+        KEEL_TRY(keel::fft::irfft_1d(xf.as_ref(), nfft, xp.as_mut_ref(), scratch.allocator()));
         for (usize k = 0; k < n; ++k) out[k] = xp[k];
         return Error::ok();
     }
@@ -150,10 +150,11 @@ Error cconv(ArrayRef<f64> x, ArrayRef<f64> y, usize n, MutArrayRef<f64> out, All
     if (n >= 64) {
         Array<c64> xf(n, c64(0.0, 0.0), scratch.allocator());
         Array<c64> yf(n, c64(0.0, 0.0), scratch.allocator());
-        keel::fft::fft_1d_real(xw.as_ref(), xf.as_mut_ref());
-        keel::fft::fft_1d_real(yw.as_ref(), yf.as_mut_ref());
+        KEEL_TRY(keel::fft::fft_1d_real(xw.as_ref(), xf.as_mut_ref(), scratch.allocator()));
+        KEEL_TRY(keel::fft::fft_1d_real(yw.as_ref(), yf.as_mut_ref(), scratch.allocator()));
         for (usize k = 0; k < n; ++k) xf[k] *= yf[k];
-        keel::fft::ifft_1d_inplace(xf.as_mut_ref());
+        KEEL_TRY(keel::fft::ifft_1d_inplace(xf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
         for (usize k = 0; k < n; ++k) out[k] = xf[k].real();
         return Error::ok();
     }
@@ -217,10 +218,10 @@ Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, MutArrayRef<f64> r_out, MutArrayRe
         for (usize i = 0; i < ny; ++i) yp[i] = y[i];
         Array<c64> xf(nhalf, c64(0.0, 0.0), scratch.allocator());
         Array<c64> yf(nhalf, c64(0.0, 0.0), scratch.allocator());
-        keel::fft::rfft_1d(xp.as_ref(), xf.as_mut_ref());
-        keel::fft::rfft_1d(yp.as_ref(), yf.as_mut_ref());
+        KEEL_TRY(keel::fft::rfft_1d(xp.as_ref(), xf.as_mut_ref(), scratch.allocator()));
+        KEEL_TRY(keel::fft::rfft_1d(yp.as_ref(), yf.as_mut_ref(), scratch.allocator()));
         for (usize k = 0; k < nhalf; ++k) xf[k] *= keel::conj(yf[k]);
-        keel::fft::irfft_1d(xf.as_ref(), xp.as_mut_ref(), nfft);
+        KEEL_TRY(keel::fft::irfft_1d(xf.as_ref(), nfft, xp.as_mut_ref(), scratch.allocator()));
         const usize neg_lags = as<usize>(max_lag);
         for (usize i = 0; i < neg_lags; ++i) r_out[i] = xp[nfft - neg_lags + i];
         for (usize i = 0; i <= neg_lags; ++i) r_out[neg_lags + i] = xp[i];
@@ -262,10 +263,13 @@ Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, MutArrayRef<c64> r_out, MutArrayRe
         Array<c64> fy(nfft, c64(0.0, 0.0), scratch.allocator());
         for (usize i = 0; i < nx; ++i) fx[i] = x[i];
         for (usize i = 0; i < ny; ++i) fy[i] = y[i];
-        keel::fft::fft_1d_inplace(fx.as_mut_ref());
-        keel::fft::fft_1d_inplace(fy.as_mut_ref());
+        KEEL_TRY(keel::fft::fft_1d_inplace(fx.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
+        KEEL_TRY(keel::fft::fft_1d_inplace(fy.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
         for (usize k = 0; k < nfft; ++k) fx[k] *= keel::conj(fy[k]);
-        keel::fft::ifft_1d_inplace(fx.as_mut_ref());
+        KEEL_TRY(keel::fft::ifft_1d_inplace(fx.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
         const usize neg_lags = as<usize>(max_lag);
         for (usize i = 0; i < neg_lags; ++i) r_out[i] = fx[nfft - neg_lags + i];
         for (usize i = 0; i <= neg_lags; ++i) r_out[neg_lags + i] = fx[i];
@@ -387,17 +391,19 @@ Error xcorr2(MatRef<f64> a, MatRef<f64> b, MutMatRef<f64> out, Allocator* alloc)
                 pb[j * r_out + i] = b_ptr[(cb - 1 - j) * rb + (rb - 1 - i)];
             }
         }
-        const usize half_cells =
-            keel::fft::rfft_2d_complex_count(r_out, c_out, keel::fft::FftStorageOrder::ColMajor);
+        const usize half_rows = r_out / 2 + 1;
+        const usize half_cells = half_rows * c_out;
         Array<c64> fa(half_cells, c64(0.0, 0.0), scratch.allocator());
         Array<c64> fb(half_cells, c64(0.0, 0.0), scratch.allocator());
-        keel::fft::rfft_2d(pa.as_ref(), fa.as_mut_ref(), r_out, c_out,
-                           keel::fft::FftStorageOrder::ColMajor);
-        keel::fft::rfft_2d(pb.as_ref(), fb.as_mut_ref(), r_out, c_out,
-                           keel::fft::FftStorageOrder::ColMajor);
+        KEEL_TRY(keel::fft::rfft_2d(MatRef<f64>(pa.as_ref(), r_out, c_out),
+                                    MutMatRef<c64>(fa.as_mut_ref(), half_rows, c_out),
+                                    scratch.allocator()));
+        KEEL_TRY(keel::fft::rfft_2d(MatRef<f64>(pb.as_ref(), r_out, c_out),
+                                    MutMatRef<c64>(fb.as_mut_ref(), half_rows, c_out),
+                                    scratch.allocator()));
         for (usize k = 0; k < half_cells; ++k) fa[k] *= fb[k];
-        keel::fft::irfft_2d(fa.as_ref(), MutArrayRef<f64>(out_ptr, cells_out), r_out, c_out,
-                            keel::fft::FftStorageOrder::ColMajor);
+        KEEL_TRY(keel::fft::irfft_2d(MatRef<c64>(fa.as_ref(), half_rows, c_out), out,
+                                     scratch.allocator()));
         return Error::ok();
     }
 

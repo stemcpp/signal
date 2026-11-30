@@ -84,8 +84,8 @@ Error cross_welch_impl(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, u
             seg_x[i] = 0.0;
             seg_y[i] = 0.0;
         }
-        keel::fft::rfft_1d(seg_x.as_ref(), spec_x.as_mut_ref());
-        keel::fft::rfft_1d(seg_y.as_ref(), spec_y.as_mut_ref());
+        KEEL_TRY(keel::fft::rfft_1d(seg_x.as_ref(), spec_x.as_mut_ref(), scratch_alloc));
+        KEEL_TRY(keel::fft::rfft_1d(seg_y.as_ref(), spec_y.as_mut_ref(), scratch_alloc));
         for (usize i = 0; i < n_out; ++i) {
             out.sxx[i] += keel::norm(spec_x[i]);
             out.syy[i] += keel::norm(spec_y[i]);
@@ -130,7 +130,8 @@ Error stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap, usize
         for (usize i = m; i < nfft; ++i) {
             frame[i] = c64(0.0, 0.0);
         }
-        keel::fft::fft_1d_inplace(frame.as_mut_ref());
+        KEEL_TRY(keel::fft::fft_1d_inplace(frame.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
         if (is_centered) {
             for (usize r = 0; r < out_rows; ++r) {
                 s_ptr[k * out_rows + r] = frame[(r + c_shift) % nfft];
@@ -177,7 +178,7 @@ Error periodogram(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 fs,
     }
 
     Array<c64> spec(n_out, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::rfft_1d(buf.as_ref(), spec.as_mut_ref());
+    KEEL_TRY(keel::fft::rfft_1d(buf.as_ref(), spec.as_mut_ref(), scratch.allocator()));
 
     const bool is_odd = (nfft & usize{1}) != 0;
     const f64 scale = 1.0 / (win_power * fs);
@@ -221,7 +222,8 @@ Error periodogram(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, f64 fs,
     if (!keel::is_finite(win_power) || !(win_power > 0.0)) {
         return ErrorCode::InvalidArgument;
     }
-    keel::fft::fft_1d_inplace(buf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_inplace(buf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
 
     const f64 scale = 1.0 / (win_power * fs);
     for (usize i = 0; i < nfft; ++i) {
@@ -269,7 +271,7 @@ Error pwelch(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft, 
         for (usize i = win_len; i < nfft; ++i) {
             seg[i] = 0.0;
         }
-        keel::fft::rfft_1d(seg.as_ref(), spec.as_mut_ref());
+        KEEL_TRY(keel::fft::rfft_1d(seg.as_ref(), spec.as_mut_ref(), scratch.allocator()));
         for (usize i = 0; i < n_out; ++i) {
             f64 mag2 = keel::norm(spec[i]);
             if (i > 0 && (is_odd || i < nfft / 2)) {
@@ -324,7 +326,8 @@ Error pwelch(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft, 
         for (usize i = win_len; i < nfft; ++i) {
             buf[i] = c64(0.0, 0.0);
         }
-        keel::fft::fft_1d_inplace(buf.as_mut_ref());
+        KEEL_TRY(keel::fft::fft_1d_inplace(buf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
         for (usize i = 0; i < nfft; ++i) {
             pxx_out[i] += keel::norm(buf[i]);
         }
@@ -525,7 +528,7 @@ Error spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize n
         for (usize i = win_len; i < nfft; ++i) {
             seg_buf[i] = 0.0;
         }
-        keel::fft::rfft_1d(seg_buf.as_ref(), spec.as_mut_ref());
+        KEEL_TRY(keel::fft::rfft_1d(seg_buf.as_ref(), spec.as_mut_ref(), scratch.allocator()));
         for (usize i = 0; i < n_freqs; ++i) {
             s_ptr[seg * n_freqs + i] = spec[i];
         }
@@ -597,7 +600,9 @@ Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft, Stf
                 fcol[r] = s_ptr[k * in_rows + r];
             }
         }
-        keel::fft::ifft_1d_inplace(fcol.as_mut_ref());
+        KEEL_TRY(keel::fft::ifft_1d_inplace(fcol.as_mut_ref(),
+                                            keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
         const usize start = k * hop;
         for (usize i = 0; i < m; ++i) {
             x_out[start + i] += window[i] * fcol[i].real();

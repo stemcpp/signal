@@ -829,7 +829,8 @@ Error poly2lsf(ArrayRef<f64> a, MutArrayRef<f64> lsf_out, Allocator* alloc) {
     lsf_tmp.reserve(n);
     const ArrayRef<f64> polys[2] = {p_poly.as_ref(), q_poly.as_ref()};
     for (usize pi = 0; pi < 2; ++pi) {
-        const Array<c64> rts = keel::poly::roots(polys[pi], scratch.allocator());
+        KEEL_TRY_ASSIGN(const Array<c64> rts,
+                        keel::poly::roots(polys[pi], scratch.allocator()));
         for (usize i = 0; i < rts.size(); ++i) {
             const f64 ang = keel::atan2(rts[i].imag(), rts[i].real());
             if (ang > 1e-9 && ang < kPi - 1e-9) {

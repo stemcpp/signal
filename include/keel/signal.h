@@ -25,6 +25,13 @@ enum class FwhtOrdering : u8 {
     Dyadic,
 };
 
+enum class DctType : u8 {
+    Type1 = 1,
+    Type2 = 2,
+    Type3 = 3,
+    Type4 = 4,
+};
+
 enum class PeakWidthRef : u8 {
     HalfProm = 0,
     HalfHeight,
@@ -53,8 +60,8 @@ void hamming(MutArrayRef<f64> out) noexcept;
 void blackman(MutArrayRef<f64> out) noexcept;
 void bartlett(MutArrayRef<f64> out) noexcept;
 void triang(MutArrayRef<f64> out) noexcept;
-void kaiser(f64 beta, MutArrayRef<f64> out) noexcept;
-void tukeywin(f64 r, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error kaiser(f64 beta, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error tukeywin(f64 r, MutArrayRef<f64> out) noexcept;
 void flattopwin(MutArrayRef<f64> out) noexcept;
 void parzenwin(MutArrayRef<f64> out) noexcept;
 void nuttallwin(MutArrayRef<f64> out) noexcept;
@@ -119,11 +126,12 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 [[nodiscard]] BiquadState biquad_zi(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2) noexcept;
 
 // Apply an `L x 6` column-major SOS cascade to `x`, writing `x.size()` samples to `y`.
-// Optional `zi` has length `>= 2 * L` (interleaved `(s1, s2)` per section) or empty.
+// Optional `zi` / `zf` have length `>= 2 * L` (interleaved `(s1, s2)` per section) or empty.
 [[nodiscard]] Error sosfilt(MatRef<f64> sos, ArrayRef<f64> x, MutArrayRef<f64> y,
                             Allocator* alloc = nullptr);
 [[nodiscard]] Error sosfilt(MatRef<f64> sos, ArrayRef<f64> x, ArrayRef<f64> zi,
-                            MutArrayRef<f64> y, Allocator* alloc = nullptr);
+                            MutArrayRef<f64> y, MutArrayRef<f64> zf = {},
+                            Allocator* alloc = nullptr);
 
 // Zero-phase forward-backward SOS cascade on `x`, writing `x.size()` samples to `y`.
 [[nodiscard]] Error sosfiltfilt(MatRef<f64> sos, ArrayRef<f64> x, MutArrayRef<f64> y,
@@ -144,10 +152,10 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 
 // Orthonormal 1-D Discrete Cosine Transform (Types 1, 2, 3, 4; default Type 2).
 [[nodiscard]] Error dct(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc = nullptr);
-[[nodiscard]] Error dct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out,
+[[nodiscard]] Error dct(ArrayRef<f64> x, DctType type, MutArrayRef<f64> out,
                         Allocator* alloc = nullptr);
 [[nodiscard]] Error idct(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc = nullptr);
-[[nodiscard]] Error idct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out,
+[[nodiscard]] Error idct(ArrayRef<f64> x, DctType type, MutArrayRef<f64> out,
                          Allocator* alloc = nullptr);
 
 // Fast Walsh-Hadamard Transform (`out.size()` must be a power of 2; `x` is zero-padded/truncated).
@@ -216,6 +224,14 @@ struct PeakResult {
     Array<f64> locations;
     Array<f64> widths;
     Array<f64> prominences;
+
+    PeakResult() noexcept = default;
+    explicit PeakResult(Allocator* alloc) noexcept
+        : values(alloc), locations(alloc), widths(alloc), prominences(alloc) {}
+    PeakResult(Array<f64> values_in, Array<f64> locations_in, Array<f64> widths_in,
+               Array<f64> prominences_in) noexcept
+        : values(move(values_in)), locations(move(locations_in)), widths(move(widths_in)),
+          prominences(move(prominences_in)) {}
 };
 
 // Strict local-maxima finder with prominence, width, distance, sorting, and NPeaks filtering.
@@ -312,11 +328,20 @@ struct ZpkResult {
     Array<c64> z;
     Array<c64> p;
     f64 k = 1.0;
+
+    ZpkResult() noexcept = default;
+    explicit ZpkResult(Allocator* alloc) noexcept : z(alloc), p(alloc) {}
+    ZpkResult(Array<c64> z_in, Array<c64> p_in, f64 k_in = 1.0) noexcept
+        : z(move(z_in)), p(move(p_in)), k(k_in) {}
 };
 
 struct TfResult {
     Array<f64> b;
     Array<f64> a;
+
+    TfResult() noexcept = default;
+    explicit TfResult(Allocator* alloc) noexcept : b(alloc), a(alloc) {}
+    TfResult(Array<f64> b_in, Array<f64> a_in) noexcept : b(move(b_in)), a(move(a_in)) {}
 };
 
 struct OrderResult {
@@ -330,6 +355,11 @@ struct FirpmOrdResult {
     Array<f64> f;
     Array<f64> a;
     Array<f64> w;
+
+    FirpmOrdResult() noexcept = default;
+    explicit FirpmOrdResult(Allocator* alloc) noexcept : f(alloc), a(alloc), w(alloc) {}
+    FirpmOrdResult(i32 order_in, Array<f64> f_in, Array<f64> a_in, Array<f64> w_in) noexcept
+        : order(order_in), f(move(f_in)), a(move(a_in)), w(move(w_in)) {}
 };
 
 struct KaiserOrdResult {
@@ -337,6 +367,11 @@ struct KaiserOrdResult {
     Array<f64> wn;
     f64 beta = 0.0;
     KaiserBandType ftype = KaiserBandType::Low;
+
+    KaiserOrdResult() noexcept = default;
+    explicit KaiserOrdResult(Allocator* alloc) noexcept : wn(alloc) {}
+    KaiserOrdResult(i32 order_in, Array<f64> wn_in, f64 beta_in, KaiserBandType ftype_in) noexcept
+        : order(order_in), wn(move(wn_in)), beta(beta_in), ftype(ftype_in) {}
 };
 
 // Analog lowpass prototypes (cutoff Omega = 1 rad/s).
@@ -529,6 +564,11 @@ struct SosResult {
     usize num_sections = 0;
     f64 gain = 1.0;
 
+    SosResult() noexcept = default;
+    explicit SosResult(Allocator* alloc) noexcept : sos(alloc) {}
+    SosResult(Array<f64> sos_in, usize num_sections_in, f64 gain_in = 1.0) noexcept
+        : sos(move(sos_in)), num_sections(num_sections_in), gain(gain_in) {}
+
     [[nodiscard]] MatRef<f64> view() const noexcept {
         return MatRef<f64>(sos.as_ref(), num_sections, 6);
     }
@@ -541,8 +581,23 @@ struct StateSpaceResult {
     f64 d = 0.0;
     usize order = 0;
 
+    StateSpaceResult() noexcept = default;
+    explicit StateSpaceResult(Allocator* alloc) noexcept : a(alloc), b(alloc), c(alloc) {}
+    StateSpaceResult(Array<f64> a_in, Array<f64> b_in, Array<f64> c_in, f64 d_in,
+                     usize order_in) noexcept
+        : a(move(a_in)), b(move(b_in)), c(move(c_in)), d(d_in), order(order_in) {}
+
     [[nodiscard]] MatRef<f64> a_view() const noexcept {
         return MatRef<f64>(a.as_ref(), order, order);
+    }
+    [[nodiscard]] MatRef<f64> b_view() const noexcept {
+        return MatRef<f64>(b.as_ref(), order, 1);
+    }
+    [[nodiscard]] MatRef<f64> c_view() const noexcept {
+        return MatRef<f64>(c.as_ref(), 1, order);
+    }
+    [[nodiscard]] MatRef<f64> d_view() const noexcept {
+        return MatRef<f64>(ArrayRef<f64>(&d, 1), 1, 1);
     }
 };
 
@@ -573,6 +628,10 @@ enum class XcorrScale : u8 {
 struct DeconvResult {
     Array<f64> q;
     Array<f64> r;
+
+    DeconvResult() noexcept = default;
+    explicit DeconvResult(Allocator* alloc) noexcept : q(alloc), r(alloc) {}
+    DeconvResult(Array<f64> q_in, Array<f64> r_in) noexcept : q(move(q_in)), r(move(r_in)) {}
 };
 
 [[nodiscard]] constexpr usize xcov_length(usize nx, usize ny, i32 maxlag = -1) noexcept {
@@ -651,6 +710,10 @@ struct DeconvResult {
 struct ResampleResult {
     Array<f64> y;
     Array<f64> b;
+
+    ResampleResult() noexcept = default;
+    explicit ResampleResult(Allocator* alloc) noexcept : y(alloc), b(alloc) {}
+    ResampleResult(Array<f64> y_in, Array<f64> b_in) noexcept : y(move(y_in)), b(move(b_in)) {}
 };
 
 // Anti-aliased integer decimation (order-8 Chebyshev I, Rp=0.05 dB, zero-phase filtfilt).
@@ -672,16 +735,29 @@ struct LevinsonResult {
     Array<f64> a;
     f64 e = 0.0;
     Array<f64> k;
+
+    LevinsonResult() noexcept = default;
+    explicit LevinsonResult(Allocator* alloc) noexcept : a(alloc), k(alloc) {}
+    LevinsonResult(Array<f64> a_in, f64 e_in, Array<f64> k_in) noexcept
+        : a(move(a_in)), e(e_in), k(move(k_in)) {}
 };
 
 struct RlevinsonResult {
     Array<f64> r;
     Array<f64> k;
+
+    RlevinsonResult() noexcept = default;
+    explicit RlevinsonResult(Allocator* alloc) noexcept : r(alloc), k(alloc) {}
+    RlevinsonResult(Array<f64> r_in, Array<f64> k_in) noexcept : r(move(r_in)), k(move(k_in)) {}
 };
 
 struct ArResult {
     Array<f64> a;
     f64 e = 0.0;
+
+    ArResult() noexcept = default;
+    explicit ArResult(Allocator* alloc) noexcept : a(alloc) {}
+    ArResult(Array<f64> a_in, f64 e_in) noexcept : a(move(a_in)), e(e_in) {}
 };
 
 // Levinson-Durbin recursion (`order < 0` uses `r.size() - 1`).
@@ -776,6 +852,12 @@ struct PspectrumResult {
     Array<f64> f; // n_freq
     Array<f64> t; // n_cols (empty in power mode)
 
+    PspectrumResult() noexcept = default;
+    explicit PspectrumResult(Allocator* alloc) noexcept : p(alloc), f(alloc), t(alloc) {}
+    PspectrumResult(Array<f64> p_in, usize n_freq_in, usize n_cols_in, Array<f64> f_in,
+                    Array<f64> t_in) noexcept
+        : p(move(p_in)), n_freq(n_freq_in), n_cols(n_cols_in), f(move(f_in)), t(move(t_in)) {}
+
     [[nodiscard]] MatRef<f64> p_view() const noexcept {
         return MatRef<f64>(p.as_ref(), n_freq, n_cols);
     }
@@ -792,16 +874,31 @@ struct RainflowCycle {
 struct EnvSpectrumResult {
     Array<f64> es;
     Array<f64> f;
+
+    EnvSpectrumResult() noexcept = default;
+    explicit EnvSpectrumResult(Allocator* alloc) noexcept : es(alloc), f(alloc) {}
+    EnvSpectrumResult(Array<f64> es_in, Array<f64> f_in) noexcept
+        : es(move(es_in)), f(move(f_in)) {}
 };
 
 struct TachoRpmResult {
     Array<f64> rpm;
     Array<f64> time;
+
+    TachoRpmResult() noexcept = default;
+    explicit TachoRpmResult(Allocator* alloc) noexcept : rpm(alloc), time(alloc) {}
+    TachoRpmResult(Array<f64> rpm_in, Array<f64> time_in) noexcept
+        : rpm(move(rpm_in)), time(move(time_in)) {}
 };
 
 struct TsaResult {
     Array<f64> avg;
     Array<f64> theta;
+
+    TsaResult() noexcept = default;
+    explicit TsaResult(Allocator* alloc) noexcept : avg(alloc), theta(alloc) {}
+    TsaResult(Array<f64> avg_in, Array<f64> theta_in) noexcept
+        : avg(move(avg_in)), theta(move(theta_in)) {}
 };
 
 // Bandpower from precomputed PSD (rectangular full-range or clipped trapezoidal over [f_lo, f_hi]).
@@ -926,6 +1023,12 @@ struct RiseFallResult {
     Array<f64> ut;
     f64 ll = 0.0;
     f64 ul = 0.0;
+
+    RiseFallResult() noexcept = default;
+    explicit RiseFallResult(Allocator* alloc) noexcept : dur(alloc), lt(alloc), ut(alloc) {}
+    RiseFallResult(Array<f64> dur_in, Array<f64> lt_in, Array<f64> ut_in, f64 ll_in,
+                   f64 ul_in) noexcept
+        : dur(move(dur_in)), lt(move(lt_in)), ut(move(ut_in)), ll(ll_in), ul(ul_in) {}
 };
 
 struct SigRoi {

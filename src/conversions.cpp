@@ -219,16 +219,18 @@ inline c64 pair_centroid(const RootPair& p) noexcept {
     return (p.a + p.b) * 0.5;
 }
 
-void append_section_roots(const f64* coeffs, usize n, Array<c64>& out, Allocator* scratch_alloc) {
+Error append_section_roots(const f64* coeffs, usize n, Array<c64>& out, Allocator* scratch_alloc) {
     usize trimmed_len = n;
     while (trimmed_len > 1 && keel::abs(coeffs[trimmed_len - 1]) < 1e-15) {
         --trimmed_len;
     }
-    if (trimmed_len < 2) return;
-    Array<c64> r = keel::poly::roots(ArrayRef<f64>(coeffs, trimmed_len), scratch_alloc);
+    if (trimmed_len < 2) return Error::ok();
+    KEEL_TRY_ASSIGN(Array<c64> r,
+                    keel::poly::roots(ArrayRef<f64>(coeffs, trimmed_len), scratch_alloc));
     for (usize i = 0; i < r.size(); ++i) {
         out.push_back(r[i]);
     }
+    return Error::ok();
 }
 
 } // namespace
@@ -313,8 +315,8 @@ Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
         }
     }
     const f64 gain = (b_lead / a[0]).real();
-    const Array<c64> zeros = keel::poly::roots(b, scratch.allocator());
-    const Array<c64> poles = keel::poly::roots(a, scratch.allocator());
+    KEEL_TRY_ASSIGN(const Array<c64> zeros, keel::poly::roots(b, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const Array<c64> poles, keel::poly::roots(a, scratch.allocator()));
     return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
 }
 
@@ -331,8 +333,8 @@ Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
         }
     }
     const f64 gain = b_lead / a[0];
-    const Array<c64> zeros = keel::poly::roots(b, scratch.allocator());
-    const Array<c64> poles = keel::poly::roots(a, scratch.allocator());
+    KEEL_TRY_ASSIGN(const Array<c64> zeros, keel::poly::roots(b, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const Array<c64> poles, keel::poly::roots(a, scratch.allocator()));
     return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
 }
 
@@ -373,8 +375,8 @@ Result<ZpkResult> sos2zp(MatRef<f64> sos, f64 gain, Allocator* alloc) {
                               sos_ptr[2 * num_sections + i]};
         const f64 a_arr[3] = {sos_ptr[3 * num_sections + i], sos_ptr[4 * num_sections + i],
                               sos_ptr[5 * num_sections + i]};
-        append_section_roots(b_arr, 3, out.z, scratch.allocator());
-        append_section_roots(a_arr, 3, out.p, scratch.allocator());
+        KEEL_TRY(append_section_roots(b_arr, 3, out.z, scratch.allocator()));
+        KEEL_TRY(append_section_roots(a_arr, 3, out.p, scratch.allocator()));
         if (keel::abs(a_arr[0]) > 1e-15) {
             total_gain *= b_arr[0] / a_arr[0];
         }

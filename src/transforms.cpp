@@ -145,12 +145,13 @@ Error rceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
     if (n == 0) return Error::ok();
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> buf(n, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::fft_1d_real(x, buf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_real(x, buf.as_mut_ref(), scratch.allocator()));
     for (usize i = 0; i < n; ++i) {
         const f64 mag = keel::abs(buf[i]);
         buf[i] = c64(keel::log(keel::max(mag, 1e-300)), 0.0);
     }
-    keel::fft::ifft_1d_inplace(buf.as_mut_ref());
+    KEEL_TRY(keel::fft::ifft_1d_inplace(buf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                        scratch.allocator()));
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
     return Error::ok();
 }
@@ -178,9 +179,11 @@ Error rceps_minphase(ArrayRef<f64> x, MutArrayRef<f64> cep_out, MutArrayRef<f64>
         }
         wbuf[i] = c64(w * cep_out[i], 0.0);
     }
-    keel::fft::fft_1d_inplace(wbuf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_inplace(wbuf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
     for (usize i = 0; i < n; ++i) wbuf[i] = keel::exp(wbuf[i]);
-    keel::fft::ifft_1d_inplace(wbuf.as_mut_ref());
+    KEEL_TRY(keel::fft::ifft_1d_inplace(wbuf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                        scratch.allocator()));
     for (usize i = 0; i < n; ++i) minphase_out[i] = wbuf[i].real();
     return Error::ok();
 }
@@ -192,7 +195,7 @@ Result<f64> cceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> buf(n, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::fft_1d_real(x, buf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_real(x, buf.as_mut_ref(), scratch.allocator()));
 
     Array<f64> ph(n, 0.0, scratch.allocator());
     Array<f64> lmag(n, 0.0, scratch.allocator());
@@ -215,7 +218,8 @@ Result<f64> cceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
         ph[i] -= kPi * nd * as<f64>(i) / as<f64>(nh);
     }
     for (usize i = 0; i < n; ++i) buf[i] = c64(lmag[i], ph[i]);
-    keel::fft::ifft_1d_inplace(buf.as_mut_ref());
+    KEEL_TRY(keel::fft::ifft_1d_inplace(buf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                        scratch.allocator()));
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
     return nd;
 }
@@ -226,9 +230,10 @@ Error icceps(ArrayRef<f64> c, MutArrayRef<f64> out, Allocator* alloc) {
     if (n == 0) return Error::ok();
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> buf(n, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::fft_1d_real(c, buf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_real(c, buf.as_mut_ref(), scratch.allocator()));
     for (usize i = 0; i < n; ++i) buf[i] = keel::exp(buf[i]);
-    keel::fft::ifft_1d_inplace(buf.as_mut_ref());
+    KEEL_TRY(keel::fft::ifft_1d_inplace(buf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                        scratch.allocator()));
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
     return Error::ok();
 }
@@ -292,16 +297,16 @@ Error czt_batch(MatRef<c64> x, usize m, c64 w, c64 a, MutMatRef<c64> out, Alloca
     auto plan_res = keel::fft::FftPlan1D::create(conv_len, scratch.allocator());
     if (!plan_res.is_ok()) return ErrorCode::InvalidArgument;
     const keel::fft::FftPlan1D& plan = plan_res.value();
-    plan.exec_inplace(h.as_mut_ref(), keel::fft::FftDirection::Forward);
+    KEEL_TRY(plan.exec_inplace(h.as_mut_ref(), keel::fft::FftDirection::Forward));
 
     Array<c64> g(conv_len, c64(0.0, 0.0), scratch.allocator());
     for (usize col = 0; col < n_cols; ++col) {
         const c64* xcol = x_ptr + col * n_rows;
         for (usize n = 0; n < n_rows; ++n) g[n] = xcol[n] * pre[n];
         for (usize n = n_rows; n < conv_len; ++n) g[n] = c64(0.0, 0.0);
-        plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Forward);
+        KEEL_TRY(plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Forward));
         for (usize i = 0; i < conv_len; ++i) g[i] *= h[i];
-        plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Inverse);
+        KEEL_TRY(plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Inverse));
         c64* ycol = out_ptr + col * m;
         for (usize k = 0; k < m; ++k) ycol[k] = g[k] * post[k];
     }
@@ -348,7 +353,7 @@ Error czt_batch(MatRef<f64> x, usize m, c64 w, c64 a, MutMatRef<c64> out, Alloca
     auto plan_res = keel::fft::FftPlan1D::create(conv_len, scratch.allocator());
     if (!plan_res.is_ok()) return ErrorCode::InvalidArgument;
     const keel::fft::FftPlan1D& plan = plan_res.value();
-    plan.exec_inplace(h.as_mut_ref(), keel::fft::FftDirection::Forward);
+    KEEL_TRY(plan.exec_inplace(h.as_mut_ref(), keel::fft::FftDirection::Forward));
 
     const f64* x_ptr = x.data();
     c64* out_ptr = out.data();
@@ -357,9 +362,9 @@ Error czt_batch(MatRef<f64> x, usize m, c64 w, c64 a, MutMatRef<c64> out, Alloca
         const f64* xcol = x_ptr + col * n_rows;
         for (usize n = 0; n < n_rows; ++n) g[n] = xcol[n] * pre[n];
         for (usize n = n_rows; n < conv_len; ++n) g[n] = c64(0.0, 0.0);
-        plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Forward);
+        KEEL_TRY(plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Forward));
         for (usize i = 0; i < conv_len; ++i) g[i] *= h[i];
-        plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Inverse);
+        KEEL_TRY(plan.exec_inplace(g.as_mut_ref(), keel::fft::FftDirection::Inverse));
         c64* ycol = out_ptr + col * m;
         for (usize k = 0; k < m; ++k) ycol[k] = g[k] * post[k];
     }

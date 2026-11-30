@@ -27,13 +27,14 @@ void reverse_f64(MutArrayRef<f64> data) noexcept {
 }
 
 Error apply_sos_cascade(const f64* sos_ptr, usize num_sections, ArrayRef<f64> src,
-                        MutArrayRef<f64> dst, MutArrayRef<f64> scratch_buf,
-                        ArrayRef<f64> zi) noexcept {
+                        MutArrayRef<f64> dst, MutArrayRef<f64> scratch_buf, ArrayRef<f64> zi,
+                        MutArrayRef<f64> zf) noexcept {
     const usize n = src.size();
     ArrayRef<f64> current_src = src;
     MutArrayRef<f64> current_dst = dst.slice(0, n);
     MutArrayRef<f64> scratch_view = scratch_buf.slice(0, n);
     const bool has_zi = !zi.empty();
+    const bool has_zf = !zf.empty();
 
     for (usize s = 0; s < num_sections; ++s) {
         const f64 a0 = sos_ptr[3 * num_sections + s];
@@ -46,9 +47,16 @@ Error apply_sos_cascade(const f64* sos_ptr, usize num_sections, ArrayRef<f64> sr
         const f64 a1 = sos_ptr[4 * num_sections + s] / a0;
         const f64 a2 = sos_ptr[5 * num_sections + s] / a0;
 
-        if (has_zi) {
-            const BiquadState init_st{zi[2 * s + 0], zi[2 * s + 1]};
-            KEEL_TRY(biquad_df2t_state(b0, b1, b2, a1, a2, current_src, init_st, current_dst));
+        if (has_zi || has_zf) {
+            const BiquadState init_st =
+                has_zi ? BiquadState{zi[2 * s + 0], zi[2 * s + 1]} : BiquadState{0.0, 0.0};
+            KEEL_TRY_ASSIGN(const BiquadState fin_st,
+                            biquad_df2t_state(b0, b1, b2, a1, a2, current_src, init_st,
+                                              current_dst));
+            if (has_zf) {
+                zf[2 * s + 0] = fin_st.s1;
+                zf[2 * s + 1] = fin_st.s2;
+            }
         } else {
             KEEL_TRY(biquad_df2t(b0, b1, b2, a1, a2, current_src, current_dst));
         }
@@ -209,33 +217,41 @@ BiquadState biquad_zi(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2) noexcept {
 }
 
 Error sosfilt(MatRef<f64> sos, ArrayRef<f64> x, MutArrayRef<f64> y, Allocator* alloc) {
-    return sosfilt(sos, x, {}, y, alloc);
+    return sosfilt(sos, x, {}, y, {}, alloc);
 }
 
 Error sosfilt(MatRef<f64> sos, ArrayRef<f64> x, ArrayRef<f64> zi, MutArrayRef<f64> y,
-              Allocator* alloc) {
+              MutArrayRef<f64> zf, Allocator* alloc) {
     const usize n = x.size();
     if (y.size() < n) {
         return ErrorCode::InvalidArgument;
     }
-    if (n == 0) {
-        return Error::ok();
-    }
-    if (sos.empty()) {
-        copy_f64(y, x);
-        return Error::ok();
-    }
-    if (sos.cols() != 6) {
+    if (!sos.empty() && sos.cols() != 6) {
         return ErrorCode::InvalidArgument;
     }
     const usize num_sections = sos.rows();
     if (!zi.empty() && zi.size() / 2 < num_sections) {
         return ErrorCode::InvalidArgument;
     }
+    if (!zf.empty() && zf.size() / 2 < num_sections) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (n == 0) {
+        if (!zf.empty()) {
+            for (usize i = 0; i < 2 * num_sections; ++i) {
+                zf[i] = (!zi.empty()) ? zi[i] : 0.0;
+            }
+        }
+        return Error::ok();
+    }
+    if (sos.empty()) {
+        copy_f64(y, x);
+        return Error::ok();
+    }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> buf(n, scratch.allocator());
-    return apply_sos_cascade(sos.data(), num_sections, x, y, buf, zi);
+    return apply_sos_cascade(sos.data(), num_sections, x, y, buf, zi, zf);
 }
 
 Error sosfiltfilt(MatRef<f64> sos, ArrayRef<f64> x, MutArrayRef<f64> y, Allocator* alloc) {
@@ -310,11 +326,11 @@ Error sosfiltfilt(MatRef<f64> sos, ArrayRef<f64> x, MutArrayRef<f64> y, Allocato
     };
 
     scale_zi(ext[0]);
-    KEEL_TRY(apply_sos_cascade(sos_ptr, num_sections, ext, fwd, cascade_scratch, zi_scaled));
+    KEEL_TRY(apply_sos_cascade(sos_ptr, num_sections, ext, fwd, cascade_scratch, zi_scaled, {}));
 
     reverse_f64(fwd);
     scale_zi(fwd[0]);
-    KEEL_TRY(apply_sos_cascade(sos_ptr, num_sections, fwd, bwd, cascade_scratch, zi_scaled));
+    KEEL_TRY(apply_sos_cascade(sos_ptr, num_sections, fwd, bwd, cascade_scratch, zi_scaled, {}));
 
     reverse_f64(bwd);
     copy_f64(y, ArrayRef<f64>(bwd).slice(edge, n));
@@ -619,7 +635,7 @@ Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     f64 rho = 0.0;
     if (a.size() >= 2) {
-        const Array<c64> r = keel::poly::roots(a, scratch.allocator());
+        KEEL_TRY_ASSIGN(const Array<c64> r, keel::poly::roots(a, scratch.allocator()));
         for (usize i = 0; i < r.size(); ++i) {
             rho = keel::max(rho, keel::abs(r[i]));
         }
@@ -822,7 +838,8 @@ Error polystab(ArrayRef<f64> a, MutArrayRef<f64> out, Allocator* alloc) {
         return Error::ok();
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<c64> r = keel::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator());
+    KEEL_TRY_ASSIGN(Array<c64> r,
+                    keel::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator()));
     for (usize k = 0; k < r.size(); ++k) {
         const f64 mag = keel::abs(r[k]);
         if (mag > 1.0) {
@@ -866,7 +883,8 @@ Error polystab(ArrayRef<c64> a, MutArrayRef<c64> out, Allocator* alloc) {
         return Error::ok();
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<c64> r = keel::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator());
+    KEEL_TRY_ASSIGN(Array<c64> r,
+                    keel::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator()));
     for (usize k = 0; k < r.size(); ++k) {
         const f64 mag = keel::abs(r[k]);
         if (mag > 1.0) {

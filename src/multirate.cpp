@@ -48,7 +48,7 @@ Error resample_impl(ArrayRef<f64> x, usize p, usize q, i32 n_order, f64 beta, Ar
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> kw(as<usize>(l_len), 0.0, scratch.allocator());
-    kaiser(beta, kw.as_mut_ref());
+    KEEL_TRY(kaiser(beta, kw.as_mut_ref()));
 
     Array<f64> fk(as<usize>(l_len), 0.0, scratch.allocator());
     f64 sum_fk = 0.0;
@@ -210,7 +210,7 @@ Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out
     Array<f64> b_pad(nfft, 0.0, scratch.allocator());
     for (usize i = 0; i < nb; ++i) b_pad[i] = b[i];
     Array<c64> bf(n_half, c64(0.0, 0.0), scratch.allocator());
-    keel::fft::rfft_1d(b_pad.as_ref(), bf.as_mut_ref());
+    KEEL_TRY(keel::fft::rfft_1d(b_pad.as_ref(), bf.as_mut_ref(), scratch.allocator()));
 
     Array<f64> x_pad(nfft, 0.0, scratch.allocator());
     Array<c64> xf(n_half, c64(0.0, 0.0), scratch.allocator());
@@ -222,9 +222,9 @@ Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out
         const usize l = keel::min(block_l, nx - pos);
         for (usize i = 0; i < l; ++i) x_pad[i] = x_src[pos + i];
         for (usize i = l; i < nfft; ++i) x_pad[i] = 0.0;
-        keel::fft::rfft_1d(x_pad.as_ref(), xf.as_mut_ref());
+        KEEL_TRY(keel::fft::rfft_1d(x_pad.as_ref(), xf.as_mut_ref(), scratch.allocator()));
         for (usize i = 0; i < n_half; ++i) xf[i] *= bf[i];
-        keel::fft::irfft_1d(xf.as_ref(), y_blk.as_mut_ref(), nfft);
+        KEEL_TRY(keel::fft::irfft_1d(xf.as_ref(), nfft, y_blk.as_mut_ref(), scratch.allocator()));
         const usize blk_out = l + nb - 1;
         for (usize i = 0; i < blk_out && pos + i < nx; ++i) {
             out[pos + i] += y_blk[i];
@@ -268,7 +268,8 @@ Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out
 
     Array<c64> bf(nfft, c64(0.0, 0.0), scratch.allocator());
     for (usize i = 0; i < nb; ++i) bf[i] = b[i];
-    keel::fft::fft_1d_inplace(bf.as_mut_ref());
+    KEEL_TRY(keel::fft::fft_1d_inplace(bf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
 
     Array<c64> xf(nfft, c64(0.0, 0.0), scratch.allocator());
     for (usize i = 0; i < nx; ++i) out[i] = c64(0.0, 0.0);
@@ -277,9 +278,11 @@ Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out
         const usize l = keel::min(block_l, nx - pos);
         for (usize i = 0; i < l; ++i) xf[i] = x_src[pos + i];
         for (usize i = l; i < nfft; ++i) xf[i] = c64(0.0, 0.0);
-        keel::fft::fft_1d_inplace(xf.as_mut_ref());
+        KEEL_TRY(keel::fft::fft_1d_inplace(xf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
         for (usize i = 0; i < nfft; ++i) xf[i] *= bf[i];
-        keel::fft::ifft_1d_inplace(xf.as_mut_ref());
+        KEEL_TRY(keel::fft::ifft_1d_inplace(xf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
         const usize blk_out = l + nb - 1;
         for (usize i = 0; i < blk_out && pos + i < nx; ++i) {
             out[pos + i] += xf[i];

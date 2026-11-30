@@ -41,8 +41,8 @@ void test_windows() {
     sig::blackman(w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
     sig::bartlett(w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
     sig::triang(w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
-    sig::kaiser(5.0, w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
-    sig::tukeywin(0.5, w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
+    CHECK(sig::kaiser(5.0, w_slice(1)).is_ok()); CHECK_NEAR(w[0], 1.0, 1e-15);
+    CHECK(sig::tukeywin(0.5, w_slice(1)).is_ok()); CHECK_NEAR(w[0], 1.0, 1e-15);
     sig::flattopwin(w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
     sig::parzenwin(w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
     sig::nuttallwin(w_slice(1)); CHECK_NEAR(w[0], 1.0, 1e-15);
@@ -86,16 +86,17 @@ void test_windows() {
     CHECK_NEAR(w[2], 1.0, 1e-14);
 
     // Kaiser symmetry and peak
-    sig::kaiser(4.0, w_slice(9));
+    CHECK(sig::kaiser(-1.0, w_slice(9)).code == ErrorCode::InvalidArgument);
+    CHECK(sig::kaiser(4.0, w_slice(9)).is_ok());
     CHECK_NEAR(w[4], 1.0, 1e-14);
     for (usize i = 0; i < 4; ++i) CHECK_NEAR(w[i], w[8 - i], 1e-14);
 
     // Tukey r=0 -> rect, r=1 -> hann
     f64 h[9]{};
     sig::hann(h);
-    sig::tukeywin(1.0, w_slice(9));
+    CHECK(sig::tukeywin(1.0, w_slice(9)).is_ok());
     for (usize i = 0; i < 9; ++i) CHECK_NEAR(w[i], h[i], 1e-14);
-    sig::tukeywin(0.0, w_slice(9));
+    CHECK(sig::tukeywin(0.0, w_slice(9)).is_ok());
     for (usize i = 0; i < 9; ++i) CHECK_NEAR(w[i], 1.0, 1e-14);
 
     auto check_sym = [&](usize n) {
@@ -245,6 +246,19 @@ void test_iir_and_sos() {
         CHECK_NEAR(y_sos[i], ref[i], 1e-14);
     }
 
+    // Chunked sosfilt continuity via zi / zf
+    f64 y_sos_chunk[8]{};
+    f64 sos_zf[4]{};
+    CHECK(sig::sosfilt(sos_mat, ArrayRef<f64>(x, 3), ArrayRef<f64>{},
+                       MutArrayRef<f64>(y_sos_chunk, 3), sos_zf)
+              .is_ok());
+    CHECK(sig::sosfilt(sos_mat, ArrayRef<f64>(x + 3, 5), ArrayRef<f64>(sos_zf, 4),
+                       MutArrayRef<f64>(y_sos_chunk + 3, 5))
+              .is_ok());
+    for (usize i = 0; i < 8; ++i) {
+        CHECK_NEAR(y_sos_chunk[i], y_sos[i], 1e-14);
+    }
+
     // Zero leading coeff check
     f64 bad_sos[6] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     const MatRef<f64> bad_sos_mat(bad_sos, 1, 6);
@@ -320,7 +334,8 @@ void test_dct_fwht_hilbert() {
         for (usize i = 0; i < len; ++i) {
             x[i] = keel::sin(0.37 * keel::as<f64>(i)) + 0.5 * keel::cos(1.1 * keel::as<f64>(i));
         }
-        for (i32 type = 1; type <= 4; ++type) {
+        for (sig::DctType type :
+             {sig::DctType::Type1, sig::DctType::Type2, sig::DctType::Type3, sig::DctType::Type4}) {
             CHECK(sig::dct(x.as_ref(), type, y.as_mut_ref()).is_ok());
             CHECK(sig::idct(y.as_ref(), type, z.as_mut_ref()).is_ok());
             for (usize i = 0; i < len; ++i) {
@@ -831,6 +846,9 @@ void test_conversions() {
     CHECK(ss_res.is_ok());
     const sig::StateSpaceResult& ss = ss_res.value();
     CHECK(ss.order == 4);
+    CHECK(ss.b_view().rows() == 4 && ss.b_view().cols() == 1);
+    CHECK(ss.c_view().rows() == 1 && ss.c_view().cols() == 4);
+    CHECK(ss.d_view().rows() == 1 && ss.d_view().cols() == 1);
     auto tf3_res = sig::ss2tf(ss.a_view(), ss.b.as_ref(), ss.c.as_ref(), ss.d);
     CHECK(tf3_res.is_ok());
     const sig::TfResult& tf3 = tf3_res.value();
@@ -1110,9 +1128,13 @@ void test_hardening_regressions() {
     // 1. Kaiser large beta (no overflow) & NaN handling
     {
         f64 w[11]{};
-        sig::kaiser(1000.0, w);
+        CHECK(sig::kaiser(1000.0, w).is_ok());
         CHECK_NEAR(w[5], 1.0, 1e-14);
         for (usize i = 0; i < 11; ++i) CHECK(keel::is_finite(w[i]) && w[i] >= 0.0 && w[i] <= 1.0);
+        CHECK(sig::kaiser(nan, w).code == ErrorCode::InvalidArgument);
+        CHECK(sig::kaiser(inf, w).code == ErrorCode::InvalidArgument);
+        CHECK(sig::tukeywin(nan, w).code == ErrorCode::InvalidArgument);
+        CHECK(sig::tukeywin(inf, w).code == ErrorCode::InvalidArgument);
         CHECK(sig::gausswin(nan, w).code == ErrorCode::InvalidArgument);
         CHECK(sig::gausswin(inf, w).code == ErrorCode::InvalidArgument);
         CHECK(sig::chebwin(nan, w).code == ErrorCode::InvalidArgument);

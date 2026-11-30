@@ -39,7 +39,7 @@ void idct2_direct(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
     }
 }
 
-void dct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
+Error dct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
     const usize n = x.size();
     const usize m = 2 * n;
     Array<f64> y(m, 0.0, scratch_alloc);
@@ -48,7 +48,7 @@ void dct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
         y[m - 1 - i] = x[i];
     }
     Array<c64> spec(n + 1, c64(0.0, 0.0), scratch_alloc);
-    keel::fft::rfft_1d(y.as_ref(), spec.as_mut_ref());
+    KEEL_TRY(keel::fft::rfft_1d(y.as_ref(), spec.as_mut_ref(), scratch_alloc));
 
     const f64 w0 = keel::sqrt(1.0 / as<f64>(n));
     const f64 wk = keel::sqrt(2.0 / as<f64>(n));
@@ -59,9 +59,10 @@ void dct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
         const f64 v = (spec[k] * rot).real() * 0.5;
         out[k] = (k == 0 ? w0 : wk) * v;
     }
+    return Error::ok();
 }
 
-void idct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
+Error idct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
     const usize n = x.size();
     const usize m = 2 * n;
     const f64 w0 = keel::sqrt(1.0 / as<f64>(n));
@@ -77,10 +78,11 @@ void idct2_fft(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) 
     half[n] = c64(0.0, 0.0);
 
     Array<f64> y(m, 0.0, scratch_alloc);
-    keel::fft::irfft_1d(half.as_ref(), y.as_mut_ref(), m);
+    KEEL_TRY(keel::fft::irfft_1d(half.as_ref(), m, y.as_mut_ref(), scratch_alloc));
     for (usize i = 0; i < n; ++i) {
         out[i] = y[i];
     }
+    return Error::ok();
 }
 
 void dct1_direct(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
@@ -116,40 +118,49 @@ void dct4_direct(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
     }
 }
 
-void dct2_impl(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
+Error dct2_impl(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
     const usize n = x.size();
     if (n == 1) {
         out[0] = x[0];
-        return;
+        return Error::ok();
     }
     if (n >= 16) {
-        dct2_fft(x, out, scratch_alloc);
-    } else {
-        dct2_direct(x, out);
+        return dct2_fft(x, out, scratch_alloc);
     }
+    dct2_direct(x, out);
+    return Error::ok();
 }
 
-void idct2_impl(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
+Error idct2_impl(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* scratch_alloc) {
     const usize n = x.size();
     if (n == 1) {
         out[0] = x[0];
-        return;
+        return Error::ok();
     }
     if (n >= 16) {
-        idct2_fft(x, out, scratch_alloc);
-    } else {
-        idct2_direct(x, out);
+        return idct2_fft(x, out, scratch_alloc);
     }
+    idct2_direct(x, out);
+    return Error::ok();
 }
 
 } // namespace
 
 Error dct(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
-    return dct(x, 2, out, alloc);
+    return dct(x, DctType::Type2, out, alloc);
 }
 
-Error dct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out, Allocator* alloc) {
-    if (type < 1 || type > 4 || out.size() < x.size()) {
+Error dct(ArrayRef<f64> x, DctType type, MutArrayRef<f64> out, Allocator* alloc) {
+    if (out.size() < x.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    switch (type) {
+    case DctType::Type1:
+    case DctType::Type2:
+    case DctType::Type3:
+    case DctType::Type4:
+        break;
+    default:
         return ErrorCode::InvalidArgument;
     }
     if (x.empty()) {
@@ -162,12 +173,12 @@ Error dct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out, Allocator* alloc) {
         tmp = Array<f64>::from(x, scratch.allocator());
         src = tmp.as_ref();
     }
-    if (type == 1) {
+    if (type == DctType::Type1) {
         dct1_direct(src, out);
-    } else if (type == 2) {
-        dct2_impl(src, out, scratch.allocator());
-    } else if (type == 3) {
-        idct2_impl(src, out, scratch.allocator());
+    } else if (type == DctType::Type2) {
+        KEEL_TRY(dct2_impl(src, out, scratch.allocator()));
+    } else if (type == DctType::Type3) {
+        KEEL_TRY(idct2_impl(src, out, scratch.allocator()));
     } else {
         dct4_direct(src, out);
     }
@@ -175,11 +186,20 @@ Error dct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out, Allocator* alloc) {
 }
 
 Error idct(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
-    return idct(x, 2, out, alloc);
+    return idct(x, DctType::Type2, out, alloc);
 }
 
-Error idct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out, Allocator* alloc) {
-    if (type < 1 || type > 4 || out.size() < x.size()) {
+Error idct(ArrayRef<f64> x, DctType type, MutArrayRef<f64> out, Allocator* alloc) {
+    if (out.size() < x.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    switch (type) {
+    case DctType::Type1:
+    case DctType::Type2:
+    case DctType::Type3:
+    case DctType::Type4:
+        break;
+    default:
         return ErrorCode::InvalidArgument;
     }
     if (x.empty()) {
@@ -192,12 +212,12 @@ Error idct(ArrayRef<f64> x, i32 type, MutArrayRef<f64> out, Allocator* alloc) {
         tmp = Array<f64>::from(x, scratch.allocator());
         src = tmp.as_ref();
     }
-    if (type == 1) {
+    if (type == DctType::Type1) {
         dct1_direct(src, out);
-    } else if (type == 2) {
-        idct2_impl(src, out, scratch.allocator());
-    } else if (type == 3) {
-        dct2_impl(src, out, scratch.allocator());
+    } else if (type == DctType::Type2) {
+        KEEL_TRY(idct2_impl(src, out, scratch.allocator()));
+    } else if (type == DctType::Type3) {
+        KEEL_TRY(dct2_impl(src, out, scratch.allocator()));
     } else {
         dct4_direct(src, out);
     }
