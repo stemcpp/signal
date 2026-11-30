@@ -569,7 +569,7 @@ struct SosResult {
     SosResult(Array<f64> sos_in, usize num_sections_in, f64 gain_in = 1.0) noexcept
         : sos(move(sos_in)), num_sections(num_sections_in), gain(gain_in) {}
 
-    [[nodiscard]] MatRef<f64> view() const noexcept {
+    [[nodiscard]] MatRef<f64> view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(sos.as_ref(), num_sections, 6);
     }
 };
@@ -587,16 +587,16 @@ struct StateSpaceResult {
                      usize order_in) noexcept
         : a(move(a_in)), b(move(b_in)), c(move(c_in)), d(d_in), order(order_in) {}
 
-    [[nodiscard]] MatRef<f64> a_view() const noexcept {
+    [[nodiscard]] MatRef<f64> a_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(a.as_ref(), order, order);
     }
-    [[nodiscard]] MatRef<f64> b_view() const noexcept {
+    [[nodiscard]] MatRef<f64> b_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(b.as_ref(), order, 1);
     }
-    [[nodiscard]] MatRef<f64> c_view() const noexcept {
+    [[nodiscard]] MatRef<f64> c_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(c.as_ref(), 1, order);
     }
-    [[nodiscard]] MatRef<f64> d_view() const noexcept {
+    [[nodiscard]] MatRef<f64> d_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(ArrayRef<f64>(&d, 1), 1, 1);
     }
 };
@@ -858,7 +858,7 @@ struct PspectrumResult {
                     Array<f64> t_in) noexcept
         : p(move(p_in)), n_freq(n_freq_in), n_cols(n_cols_in), f(move(f_in)), t(move(t_in)) {}
 
-    [[nodiscard]] MatRef<f64> p_view() const noexcept {
+    [[nodiscard]] MatRef<f64> p_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(p.as_ref(), n_freq, n_cols);
     }
 };

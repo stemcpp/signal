@@ -266,25 +266,33 @@ Result<TfResult> finish_iir_design(const ZpkResult& proto, ArrayRef<f64> wn, Fil
     }
     const ZpkResult& xform = xform_res.value();
 
-    Allocator* work_alloc = analog ? alloc : scratch.allocator();
-    Array<f64> b = keel::poly::from_roots(xform.z.as_ref(), work_alloc);
-    Array<f64> a = keel::poly::from_roots(xform.p.as_ref(), work_alloc);
-    for (usize i = 0; i < b.size(); ++i) {
-        b[i] *= xform.k;
-    }
-    if (b.size() < a.size()) {
-        Array<f64> b_pad(a.size(), 0.0, work_alloc);
-        const usize off = a.size() - b.size();
-        for (usize i = 0; i < b.size(); ++i) {
-            b_pad[off + i] = b[i];
-        }
-        b = keel::move(b_pad);
+    Allocator* salloc = scratch.allocator();
+    Array<f64> b_raw = keel::poly::from_roots(xform.z.as_ref(), salloc);
+    for (usize i = 0; i < b_raw.size(); ++i) {
+        b_raw[i] *= xform.k;
     }
 
     if (analog) {
+        Array<f64> a = keel::poly::from_roots(xform.p.as_ref(), alloc);
+        const usize out_b_len = keel::max(b_raw.size(), a.size());
+        Array<f64> b(out_b_len, 0.0, alloc);
+        const usize off = out_b_len - b_raw.size();
+        for (usize i = 0; i < b_raw.size(); ++i) {
+            b[off + i] = b_raw[i];
+        }
         return TfResult{keel::move(b), keel::move(a)};
     }
-    return bilinear(b.as_ref(), a.as_ref(), 1.0, 0.0, alloc);
+
+    Array<f64> a = keel::poly::from_roots(xform.p.as_ref(), salloc);
+    if (b_raw.size() < a.size()) {
+        Array<f64> b_pad(a.size(), 0.0, salloc);
+        const usize off = a.size() - b_raw.size();
+        for (usize i = 0; i < b_raw.size(); ++i) {
+            b_pad[off + i] = b_raw[i];
+        }
+        b_raw = keel::move(b_pad);
+    }
+    return bilinear(b_raw.as_ref(), a.as_ref(), 1.0, 0.0, alloc);
 }
 
 inline f64 prewarp_wp(f64 w, bool analog) noexcept {

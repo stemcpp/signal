@@ -376,7 +376,7 @@ Error demod(MatRef<f64> y, f64 fc, f64 fs, ModulationMethod method, Optional<f64
                 ang[r] = keel::arg(yq);
             }
             if (method == ModulationMethod::Fm) {
-                (void)unwrap_phase(ang.as_ref(), kTau, ang.as_mut_ref());
+                KEEL_TRY(unwrap_phase(ang.as_ref(), kTau, ang.as_mut_ref()));
                 out_ptr[c * len + 0] = 0.0;
                 for (usize r = 1; r < len; ++r) {
                     out_ptr[c * len + r] = (1.0 / p1) * (ang[r] - ang[r - 1]);

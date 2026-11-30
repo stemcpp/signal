@@ -224,7 +224,7 @@ f64 kaiser_enbw_factor(f64 beta, Allocator* scratch_alloc) {
     if (beta <= 0.0) return 1.0;
     constexpr usize kRefLen = 1000;
     Array<f64> w(kRefLen, 0.0, scratch_alloc);
-    (void)kaiser(beta, w.as_mut_ref());
+    KEEL_ASSERT(kaiser(beta, w.as_mut_ref()).is_ok());
     f64 sum_w = 0.0;
     f64 sum_w2 = 0.0;
     for (usize i = 0; i < kRefLen; ++i) {
@@ -241,7 +241,7 @@ Array<f64> normalized_kaiser(usize len, f64 beta, Allocator* alloc) {
         out[0] = 1.0;
         return out;
     }
-    (void)kaiser(beta, out.as_mut_ref());
+    KEEL_ASSERT(kaiser(beta, out.as_mut_ref()).is_ok());
     f64 sum_w = 0.0;
     for (usize i = 0; i < len; ++i) sum_w += out[i];
     const f64 inv = (sum_w > 0.0) ? (1.0 / sum_w) : (1.0 / as<f64>(len));

@@ -455,7 +455,7 @@ inline c64 eval_freqz_c64_at(ArrayRef<c64> b, ArrayRef<c64> a, f64 w) noexcept {
 }
 
 void unwrap_phase_pi(MutArrayRef<f64> p) noexcept {
-    (void)unwrap_phase(p, kTau, p);
+    KEEL_ASSERT(unwrap_phase(p, kTau, p).is_ok());
 }
 
 bool is_trivial_denom(ArrayRef<f64> a) noexcept {

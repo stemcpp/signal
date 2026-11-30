@@ -386,22 +386,33 @@ Result<ZpkResult> sos2zp(MatRef<f64> sos, f64 gain, Allocator* alloc) {
 }
 
 Result<StateSpaceResult> tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
-    const usize na = a.size();
-    if (na < 2) return ErrorCode::InvalidArgument;
-    const f64 a0 = a[0];
-    if (keel::abs(a0) < 1e-15) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < b.size(); ++i) {
+        if (!keel::is_finite(b[i])) return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < a.size(); ++i) {
+        if (!keel::is_finite(a[i])) return ErrorCode::InvalidArgument;
+    }
+
+    usize a_start = 0;
+    while (a_start + 1 < a.size() && a[a_start] == 0.0) ++a_start;
+    const ArrayRef<f64> a_s = a.slice(a_start);
+    if (a_s.empty() || keel::abs(a_s[0]) < 1e-15) return ErrorCode::InvalidArgument;
+
+    usize b_start = 0;
+    while (b_start + 1 < b.size() && b[b_start] == 0.0) ++b_start;
+    const ArrayRef<f64> b_s = b.slice(b_start);
+    if (b_s.size() > a_s.size()) return ErrorCode::InvalidArgument;
+
+    const usize na = a_s.size();
+    const f64 a0 = a_s[0];
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<f64> ah(na, scratch.allocator());
-    for (usize i = 0; i < na; ++i) ah[i] = a[i] / a0;
+    for (usize i = 0; i < na; ++i) ah[i] = a_s[i] / a0;
 
-    const usize nb = b.size();
+    const usize nb = b_s.size();
     Array<f64> bh(na, 0.0, scratch.allocator());
-    if (nb >= na) {
-        for (usize i = 0; i < na; ++i) bh[i] = b[nb - na + i] / a0;
-    } else {
-        for (usize i = 0; i < nb; ++i) bh[na - nb + i] = b[i] / a0;
-    }
+    for (usize i = 0; i < nb; ++i) bh[na - nb + i] = b_s[i] / a0;
 
     const usize order = na - 1;
     const f64 d_val = bh[0];
@@ -413,6 +424,9 @@ Result<StateSpaceResult> tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* allo
         d_val,
         order,
     };
+    if (order == 0) {
+        return out;
+    }
     for (usize j = 0; j < order; ++j) {
         out.a[0 + j * order] = -ah[j + 1];
     }
@@ -428,6 +442,9 @@ Result<StateSpaceResult> tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* allo
 }
 
 Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d, Allocator* alloc) {
+    if (!keel::is_finite(d)) {
+        return ErrorCode::InvalidArgument;
+    }
     if (a.empty()) {
         return TfResult{Array<f64>(1, d, alloc), Array<f64>(1, 1.0, alloc)};
     }
@@ -437,6 +454,12 @@ Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d, A
     const usize order = a.rows();
     if (b.size() < order || c.size() < order) {
         return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < order * order; ++i) {
+        if (!keel::is_finite(a.data()[i])) return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < order; ++i) {
+        if (!keel::is_finite(b[i]) || !keel::is_finite(c[i])) return ErrorCode::InvalidArgument;
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
