@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -542,4 +544,4 @@ Error dpss(usize n, f64 nw, MutMatRef<f64> tapers, MutArrayRef<f64> ratios, Allo
     return Error::ok();
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

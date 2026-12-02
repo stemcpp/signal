@@ -12,7 +12,28 @@
 #include "keel/result.h"
 #include "keel/static_array.h"
 
-namespace keel::signal {
+namespace stem::signal {
+
+using keel::Allocator;
+using keel::Array;
+using keel::ArrayRef;
+using keel::ByteRef;
+using keel::c64;
+using keel::Error;
+using keel::f64;
+using keel::i32;
+using keel::i64;
+using keel::kNullOpt;
+using keel::kTau;
+using keel::Limits;
+using keel::MatRef;
+using keel::MutArrayRef;
+using keel::MutMatRef;
+using keel::Optional;
+using keel::Result;
+using keel::StaticArray;
+using keel::u8;
+using keel::usize;
 
 struct BiquadState {
     f64 s1 = 0.0;
@@ -230,8 +251,8 @@ struct PeakResult {
         : values(alloc), locations(alloc), widths(alloc), prominences(alloc) {}
     PeakResult(Array<f64> values_in, Array<f64> locations_in, Array<f64> widths_in,
                Array<f64> prominences_in) noexcept
-        : values(move(values_in)), locations(move(locations_in)), widths(move(widths_in)),
-          prominences(move(prominences_in)) {}
+        : values(keel::move(values_in)), locations(keel::move(locations_in)), widths(keel::move(widths_in)),
+          prominences(keel::move(prominences_in)) {}
 };
 
 // Strict local-maxima finder with prominence, width, distance, sorting, and NPeaks filtering.
@@ -332,7 +353,7 @@ struct ZpkResult {
     ZpkResult() noexcept = default;
     explicit ZpkResult(Allocator* alloc) noexcept : z(alloc), p(alloc) {}
     ZpkResult(Array<c64> z_in, Array<c64> p_in, f64 k_in = 1.0) noexcept
-        : z(move(z_in)), p(move(p_in)), k(k_in) {}
+        : z(keel::move(z_in)), p(keel::move(p_in)), k(k_in) {}
 };
 
 struct TfResult {
@@ -341,7 +362,7 @@ struct TfResult {
 
     TfResult() noexcept = default;
     explicit TfResult(Allocator* alloc) noexcept : b(alloc), a(alloc) {}
-    TfResult(Array<f64> b_in, Array<f64> a_in) noexcept : b(move(b_in)), a(move(a_in)) {}
+    TfResult(Array<f64> b_in, Array<f64> a_in) noexcept : b(keel::move(b_in)), a(keel::move(a_in)) {}
 };
 
 struct OrderResult {
@@ -359,7 +380,7 @@ struct FirpmOrdResult {
     FirpmOrdResult() noexcept = default;
     explicit FirpmOrdResult(Allocator* alloc) noexcept : f(alloc), a(alloc), w(alloc) {}
     FirpmOrdResult(i32 order_in, Array<f64> f_in, Array<f64> a_in, Array<f64> w_in) noexcept
-        : order(order_in), f(move(f_in)), a(move(a_in)), w(move(w_in)) {}
+        : order(order_in), f(keel::move(f_in)), a(keel::move(a_in)), w(keel::move(w_in)) {}
 };
 
 struct KaiserOrdResult {
@@ -371,7 +392,7 @@ struct KaiserOrdResult {
     KaiserOrdResult() noexcept = default;
     explicit KaiserOrdResult(Allocator* alloc) noexcept : wn(alloc) {}
     KaiserOrdResult(i32 order_in, Array<f64> wn_in, f64 beta_in, KaiserBandType ftype_in) noexcept
-        : order(order_in), wn(move(wn_in)), beta(beta_in), ftype(ftype_in) {}
+        : order(order_in), wn(keel::move(wn_in)), beta(beta_in), ftype(ftype_in) {}
 };
 
 // Analog lowpass prototypes (cutoff Omega = 1 rad/s).
@@ -466,7 +487,7 @@ enum class FirFtype : u8 {
     if (pass_at_nyquist && (order % 2 == 1) && default_window) {
         order += 1;
     }
-    return as<usize>(order + 1);
+    return keel::as<usize>(order + 1);
 }
 
 [[nodiscard]] constexpr usize fir2_length(i32 order, f64 nyquist_mag) noexcept {
@@ -474,7 +495,7 @@ enum class FirFtype : u8 {
     if ((order % 2) == 1 && nyquist_mag != 0.0) {
         order += 1;
     }
-    return as<usize>(order + 1);
+    return keel::as<usize>(order + 1);
 }
 
 // Windowed-sinc single-cutoff lowpass/highpass FIR (Hamming window, length `order + 1`).
@@ -567,7 +588,7 @@ struct SosResult {
     SosResult() noexcept = default;
     explicit SosResult(Allocator* alloc) noexcept : sos(alloc) {}
     SosResult(Array<f64> sos_in, usize num_sections_in, f64 gain_in = 1.0) noexcept
-        : sos(move(sos_in)), num_sections(num_sections_in), gain(gain_in) {}
+        : sos(keel::move(sos_in)), num_sections(num_sections_in), gain(gain_in) {}
 
     [[nodiscard]] MatRef<f64> view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(sos.as_ref(), num_sections, 6);
@@ -585,7 +606,7 @@ struct StateSpaceResult {
     explicit StateSpaceResult(Allocator* alloc) noexcept : a(alloc), b(alloc), c(alloc) {}
     StateSpaceResult(Array<f64> a_in, Array<f64> b_in, Array<f64> c_in, f64 d_in,
                      usize order_in) noexcept
-        : a(move(a_in)), b(move(b_in)), c(move(c_in)), d(d_in), order(order_in) {}
+        : a(keel::move(a_in)), b(keel::move(b_in)), c(keel::move(c_in)), d(d_in), order(order_in) {}
 
     [[nodiscard]] MatRef<f64> a_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(a.as_ref(), order, order);
@@ -631,12 +652,12 @@ struct DeconvResult {
 
     DeconvResult() noexcept = default;
     explicit DeconvResult(Allocator* alloc) noexcept : q(alloc), r(alloc) {}
-    DeconvResult(Array<f64> q_in, Array<f64> r_in) noexcept : q(move(q_in)), r(move(r_in)) {}
+    DeconvResult(Array<f64> q_in, Array<f64> r_in) noexcept : q(keel::move(q_in)), r(keel::move(r_in)) {}
 };
 
 [[nodiscard]] constexpr usize xcov_length(usize nx, usize ny, i32 maxlag = -1) noexcept {
     if (maxlag >= 0) {
-        return 2 * as<usize>(maxlag) + 1;
+        return 2 * keel::as<usize>(maxlag) + 1;
     }
     const usize n_max = (nx > ny) ? nx : ny;
     return (n_max > 0) ? (2 * n_max - 1) : 0;
@@ -713,7 +734,7 @@ struct ResampleResult {
 
     ResampleResult() noexcept = default;
     explicit ResampleResult(Allocator* alloc) noexcept : y(alloc), b(alloc) {}
-    ResampleResult(Array<f64> y_in, Array<f64> b_in) noexcept : y(move(y_in)), b(move(b_in)) {}
+    ResampleResult(Array<f64> y_in, Array<f64> b_in) noexcept : y(keel::move(y_in)), b(keel::move(b_in)) {}
 };
 
 // Anti-aliased integer decimation (order-8 Chebyshev I, Rp=0.05 dB, zero-phase filtfilt).
@@ -739,7 +760,7 @@ struct LevinsonResult {
     LevinsonResult() noexcept = default;
     explicit LevinsonResult(Allocator* alloc) noexcept : a(alloc), k(alloc) {}
     LevinsonResult(Array<f64> a_in, f64 e_in, Array<f64> k_in) noexcept
-        : a(move(a_in)), e(e_in), k(move(k_in)) {}
+        : a(keel::move(a_in)), e(e_in), k(keel::move(k_in)) {}
 };
 
 struct RlevinsonResult {
@@ -748,7 +769,7 @@ struct RlevinsonResult {
 
     RlevinsonResult() noexcept = default;
     explicit RlevinsonResult(Allocator* alloc) noexcept : r(alloc), k(alloc) {}
-    RlevinsonResult(Array<f64> r_in, Array<f64> k_in) noexcept : r(move(r_in)), k(move(k_in)) {}
+    RlevinsonResult(Array<f64> r_in, Array<f64> k_in) noexcept : r(keel::move(r_in)), k(keel::move(k_in)) {}
 };
 
 struct ArResult {
@@ -757,7 +778,7 @@ struct ArResult {
 
     ArResult() noexcept = default;
     explicit ArResult(Allocator* alloc) noexcept : a(alloc) {}
-    ArResult(Array<f64> a_in, f64 e_in) noexcept : a(move(a_in)), e(e_in) {}
+    ArResult(Array<f64> a_in, f64 e_in) noexcept : a(keel::move(a_in)), e(e_in) {}
 };
 
 // Levinson-Durbin recursion (`order < 0` uses `r.size() - 1`).
@@ -856,7 +877,7 @@ struct PspectrumResult {
     explicit PspectrumResult(Allocator* alloc) noexcept : p(alloc), f(alloc), t(alloc) {}
     PspectrumResult(Array<f64> p_in, usize n_freq_in, usize n_cols_in, Array<f64> f_in,
                     Array<f64> t_in) noexcept
-        : p(move(p_in)), n_freq(n_freq_in), n_cols(n_cols_in), f(move(f_in)), t(move(t_in)) {}
+        : p(keel::move(p_in)), n_freq(n_freq_in), n_cols(n_cols_in), f(keel::move(f_in)), t(keel::move(t_in)) {}
 
     [[nodiscard]] MatRef<f64> p_view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(p.as_ref(), n_freq, n_cols);
@@ -878,7 +899,7 @@ struct EnvSpectrumResult {
     EnvSpectrumResult() noexcept = default;
     explicit EnvSpectrumResult(Allocator* alloc) noexcept : es(alloc), f(alloc) {}
     EnvSpectrumResult(Array<f64> es_in, Array<f64> f_in) noexcept
-        : es(move(es_in)), f(move(f_in)) {}
+        : es(keel::move(es_in)), f(keel::move(f_in)) {}
 };
 
 struct TachoRpmResult {
@@ -888,7 +909,7 @@ struct TachoRpmResult {
     TachoRpmResult() noexcept = default;
     explicit TachoRpmResult(Allocator* alloc) noexcept : rpm(alloc), time(alloc) {}
     TachoRpmResult(Array<f64> rpm_in, Array<f64> time_in) noexcept
-        : rpm(move(rpm_in)), time(move(time_in)) {}
+        : rpm(keel::move(rpm_in)), time(keel::move(time_in)) {}
 };
 
 struct TsaResult {
@@ -898,7 +919,7 @@ struct TsaResult {
     TsaResult() noexcept = default;
     explicit TsaResult(Allocator* alloc) noexcept : avg(alloc), theta(alloc) {}
     TsaResult(Array<f64> avg_in, Array<f64> theta_in) noexcept
-        : avg(move(avg_in)), theta(move(theta_in)) {}
+        : avg(keel::move(avg_in)), theta(keel::move(theta_in)) {}
 };
 
 // Bandpower from precomputed PSD (rectangular full-range or clipped trapezoidal over [f_lo, f_hi]).
@@ -1028,7 +1049,7 @@ struct RiseFallResult {
     explicit RiseFallResult(Allocator* alloc) noexcept : dur(alloc), lt(alloc), ut(alloc) {}
     RiseFallResult(Array<f64> dur_in, Array<f64> lt_in, Array<f64> ut_in, f64 ll_in,
                    f64 ul_in) noexcept
-        : dur(move(dur_in)), lt(move(lt_in)), ut(move(ut_in)), ll(ll_in), ul(ul_in) {}
+        : dur(keel::move(dur_in)), lt(keel::move(lt_in)), ut(keel::move(ut_in)), ll(ll_in), ul(ul_in) {}
 };
 
 struct SigRoi {
@@ -1063,4 +1084,4 @@ struct SigRoi {
 [[nodiscard]] Result<Array<SigRoi>> removesigroi(ArrayRef<SigRoi> rois, i64 max_len,
                                                  Allocator* alloc = nullptr);
 
-} // namespace keel::signal
+} // namespace stem::signal

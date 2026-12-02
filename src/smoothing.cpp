@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -513,4 +515,4 @@ Error sgolayfilt(ArrayRef<f64> x, i32 order, i32 framelen, ArrayRef<f64> weights
     return Error::ok();
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

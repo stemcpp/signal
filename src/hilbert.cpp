@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 Error hilbert(ArrayRef<f64> x, MutArrayRef<c64> out, Allocator* alloc) {
     const usize n = x.size();
@@ -157,4 +159,4 @@ Error envelope_rms(ArrayRef<f64> x, usize window_len, MutArrayRef<f64> upper,
     return Error::ok();
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

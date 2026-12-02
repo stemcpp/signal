@@ -1,4 +1,4 @@
-#include "keel/signal.h"
+#include <stem/signal.h>
 
 #include "keel/array.h"
 #include "keel/format.h"
@@ -8,7 +8,7 @@
 namespace {
 
 using namespace keel;
-namespace sig = keel::signal;
+namespace sig = stem::signal;
 
 i32 g_failures = 0;
 
@@ -1353,9 +1353,9 @@ int main() {
     test_hardening_regressions();
 
     if (g_failures == 0) {
-        keel::println("ALL keel::signal TESTS PASSED");
+        keel::println("ALL stem::signal TESTS PASSED");
         return 0;
     }
-    keel::eprintln("%d keel::signal test failure(s)", g_failures);
+    keel::eprintln("%d stem::signal test failure(s)", g_failures);
     return 1;
 }

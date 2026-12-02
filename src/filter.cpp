@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
-#include "keel/poly.h"
+#include "stem/poly.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -635,7 +637,7 @@ Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     f64 rho = 0.0;
     if (a.size() >= 2) {
-        KEEL_TRY_ASSIGN(const Array<c64> r, keel::poly::roots(a, scratch.allocator()));
+        KEEL_TRY_ASSIGN(const Array<c64> r, stem::poly::roots(a, scratch.allocator()));
         for (usize i = 0; i < r.size(); ++i) {
             rho = keel::max(rho, keel::abs(r[i]));
         }
@@ -839,14 +841,14 @@ Error polystab(ArrayRef<f64> a, MutArrayRef<f64> out, Allocator* alloc) {
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     KEEL_TRY_ASSIGN(Array<c64> r,
-                    keel::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator()));
+                    stem::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator()));
     for (usize k = 0; k < r.size(); ++k) {
         const f64 mag = keel::abs(r[k]);
         if (mag > 1.0) {
             r[k] = r[k] / (mag * mag);
         }
     }
-    const Array<f64> monic = keel::poly::from_roots(r.as_ref(), scratch.allocator());
+    const Array<f64> monic = stem::poly::from_roots(r.as_ref(), scratch.allocator());
     for (usize k = 0; k < monic.size(); ++k) {
         out[k_lead + k] = monic[k] * gain;
     }
@@ -884,18 +886,18 @@ Error polystab(ArrayRef<c64> a, MutArrayRef<c64> out, Allocator* alloc) {
     }
     ArenaTemp scratch = keel::get_scratch(alloc);
     KEEL_TRY_ASSIGN(Array<c64> r,
-                    keel::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator()));
+                    stem::poly::roots(a.slice(k_lead, n - k_lead), scratch.allocator()));
     for (usize k = 0; k < r.size(); ++k) {
         const f64 mag = keel::abs(r[k]);
         if (mag > 1.0) {
             r[k] = r[k] / (mag * mag);
         }
     }
-    const Array<c64> monic = keel::poly::from_roots_c64(r.as_ref(), scratch.allocator());
+    const Array<c64> monic = stem::poly::from_roots_c64(r.as_ref(), scratch.allocator());
     for (usize k = 0; k < monic.size(); ++k) {
         out[k_lead + k] = monic[k] * gain;
     }
     return Error::ok();
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

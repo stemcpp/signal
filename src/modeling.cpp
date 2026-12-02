@@ -1,12 +1,14 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
-#include "keel/poly.h"
+#include "stem/poly.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -830,7 +832,7 @@ Error poly2lsf(ArrayRef<f64> a, MutArrayRef<f64> lsf_out, Allocator* alloc) {
     const ArrayRef<f64> polys[2] = {p_poly.as_ref(), q_poly.as_ref()};
     for (usize pi = 0; pi < 2; ++pi) {
         KEEL_TRY_ASSIGN(const Array<c64> rts,
-                        keel::poly::roots(polys[pi], scratch.allocator()));
+                        stem::poly::roots(polys[pi], scratch.allocator()));
         for (usize i = 0; i < rts.size(); ++i) {
             const f64 ang = keel::atan2(rts[i].imag(), rts[i].real());
             if (ang > 1e-9 && ang < kPi - 1e-9) {
@@ -875,9 +877,9 @@ Error lsf2poly(ArrayRef<f64> lsf, MutArrayRef<f64> a_out, Allocator* alloc) {
     for (usize i = 0; i < m; ++i) {
         const f64 quad[3] = {1.0, -2.0 * keel::cos(lsf[i]), 1.0};
         if ((i % 2) == 0) {
-            p_poly = keel::poly::mul(p_poly.as_ref(), ArrayRef<f64>(quad, 3), scratch.allocator());
+            p_poly = stem::poly::mul(p_poly.as_ref(), ArrayRef<f64>(quad, 3), scratch.allocator());
         } else {
-            q_poly = keel::poly::mul(q_poly.as_ref(), ArrayRef<f64>(quad, 3), scratch.allocator());
+            q_poly = stem::poly::mul(q_poly.as_ref(), ArrayRef<f64>(quad, 3), scratch.allocator());
         }
     }
     const usize out_len = m + 1;
@@ -913,4 +915,4 @@ Error peig(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
     return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/true, p_out, f_out, alloc);
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

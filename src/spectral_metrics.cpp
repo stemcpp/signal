@@ -1,4 +1,4 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
@@ -6,7 +6,9 @@
 #include "keel/fft.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -1101,4 +1103,4 @@ Result<TsaResult> tsa(ArrayRef<f64> x, f64 fs, ArrayRef<f64> rpm, f64 fs_rpm, i3
     return out;
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

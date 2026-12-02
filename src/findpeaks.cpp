@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -247,4 +249,4 @@ Result<PeakResult> findpeaks(ArrayRef<f64> x, ArrayRef<f64> locations, const Pea
     return out;
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

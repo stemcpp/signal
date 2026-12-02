@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -224,4 +226,4 @@ Error idct(ArrayRef<f64> x, DctType type, MutArrayRef<f64> out, Allocator* alloc
     return Error::ok();
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

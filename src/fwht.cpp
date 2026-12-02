@@ -1,9 +1,11 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -134,4 +136,4 @@ Error ifwht(ArrayRef<f64> x, FwhtOrdering ordering, MutArrayRef<f64> out, Alloca
     return fwht_impl(x, ordering, false, out, alloc);
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

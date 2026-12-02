@@ -1,10 +1,12 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -761,4 +763,4 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
     return abs(delta);
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

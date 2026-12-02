@@ -1,12 +1,14 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
-#include "keel/poly.h"
+#include "stem/poly.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -226,7 +228,7 @@ Error append_section_roots(const f64* coeffs, usize n, Array<c64>& out, Allocato
     }
     if (trimmed_len < 2) return Error::ok();
     KEEL_TRY_ASSIGN(Array<c64> r,
-                    keel::poly::roots(ArrayRef<f64>(coeffs, trimmed_len), scratch_alloc));
+                    stem::poly::roots(ArrayRef<f64>(coeffs, trimmed_len), scratch_alloc));
     for (usize i = 0; i < r.size(); ++i) {
         out.push_back(r[i]);
     }
@@ -315,8 +317,8 @@ Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
         }
     }
     const f64 gain = (b_lead / a[0]).real();
-    KEEL_TRY_ASSIGN(const Array<c64> zeros, keel::poly::roots(b, scratch.allocator()));
-    KEEL_TRY_ASSIGN(const Array<c64> poles, keel::poly::roots(a, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const Array<c64> zeros, stem::poly::roots(b, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const Array<c64> poles, stem::poly::roots(a, scratch.allocator()));
     return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
 }
 
@@ -333,8 +335,8 @@ Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
         }
     }
     const f64 gain = b_lead / a[0];
-    KEEL_TRY_ASSIGN(const Array<c64> zeros, keel::poly::roots(b, scratch.allocator()));
-    KEEL_TRY_ASSIGN(const Array<c64> poles, keel::poly::roots(a, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const Array<c64> zeros, stem::poly::roots(b, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const Array<c64> poles, stem::poly::roots(a, scratch.allocator()));
     return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
 }
 
@@ -352,8 +354,8 @@ Result<TfResult> sos2tf(MatRef<f64> sos, f64 gain, Allocator* alloc) {
                            sos_ptr[2 * num_sections + i]};
         const f64 as_sec[3] = {sos_ptr[3 * num_sections + i], sos_ptr[4 * num_sections + i],
                                sos_ptr[5 * num_sections + i]};
-        b = keel::poly::mul(b.as_ref(), ArrayRef<f64>(bs, 3), scratch.allocator());
-        a = keel::poly::mul(a.as_ref(), ArrayRef<f64>(as_sec, 3), scratch.allocator());
+        b = stem::poly::mul(b.as_ref(), ArrayRef<f64>(bs, 3), scratch.allocator());
+        a = stem::poly::mul(a.as_ref(), ArrayRef<f64>(as_sec, 3), scratch.allocator());
     }
     if (gain != 1.0) {
         for (usize i = 0; i < b.size(); ++i) b[i] *= gain;
@@ -524,4 +526,4 @@ Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d, A
     return out;
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 c64 goertzel_bin(ArrayRef<f64> x, f64 k_zero_based) noexcept {
     const usize n = x.size();
@@ -382,4 +384,4 @@ Error czt(ArrayRef<c64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out, Allocato
                      alloc);
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

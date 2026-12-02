@@ -1,0 +1,14 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(keel)
+find_dependency(keel_fft)
+find_dependency(stem_poly)
+
+include("${CMAKE_CURRENT_LIST_DIR}/stem_signalTargets.cmake")
+
+if(TARGET stem::stem_signal AND NOT TARGET stem::signal)
+    add_library(stem::signal ALIAS stem::stem_signal)
+endif()
+
+check_required_components(stem_signal)

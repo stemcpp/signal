@@ -1,12 +1,14 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
-#include "keel/poly.h"
+#include "stem/poly.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -267,13 +269,13 @@ Result<TfResult> finish_iir_design(const ZpkResult& proto, ArrayRef<f64> wn, Fil
     const ZpkResult& xform = xform_res.value();
 
     Allocator* salloc = scratch.allocator();
-    Array<f64> b_raw = keel::poly::from_roots(xform.z.as_ref(), salloc);
+    Array<f64> b_raw = stem::poly::from_roots(xform.z.as_ref(), salloc);
     for (usize i = 0; i < b_raw.size(); ++i) {
         b_raw[i] *= xform.k;
     }
 
     if (analog) {
-        Array<f64> a = keel::poly::from_roots(xform.p.as_ref(), alloc);
+        Array<f64> a = stem::poly::from_roots(xform.p.as_ref(), alloc);
         const usize out_b_len = keel::max(b_raw.size(), a.size());
         Array<f64> b(out_b_len, 0.0, alloc);
         const usize off = out_b_len - b_raw.size();
@@ -283,7 +285,7 @@ Result<TfResult> finish_iir_design(const ZpkResult& proto, ArrayRef<f64> wn, Fil
         return TfResult{keel::move(b), keel::move(a)};
     }
 
-    Array<f64> a = keel::poly::from_roots(xform.p.as_ref(), salloc);
+    Array<f64> a = stem::poly::from_roots(xform.p.as_ref(), salloc);
     if (b_raw.size() < a.size()) {
         Array<f64> b_pad(a.size(), 0.0, salloc);
         const usize off = a.size() - b_raw.size();
@@ -574,7 +576,7 @@ Result<ZpkResult> besselap(i32 n, Allocator* alloc) {
     for (usize i = 0; i <= as<usize>(n); ++i) {
         desc[i] = bm1[as<usize>(n) - i];
     }
-    KEEL_TRY_ASSIGN(Array<c64> poles, keel::poly::roots(desc.as_ref(), scratch.allocator()));
+    KEEL_TRY_ASSIGN(Array<c64> poles, stem::poly::roots(desc.as_ref(), scratch.allocator()));
     const f64 scale = keel::pow(bm1[0], -1.0 / as<f64>(n));
     for (usize i = 0; i < poles.size(); ++i) {
         poles[i] *= scale;
@@ -826,7 +828,7 @@ Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, Allocator* a
     ArenaTemp scratch = keel::get_scratch(alloc);
     Allocator* s_alloc = scratch.allocator();
 
-    KEEL_TRY_ASSIGN(const Array<c64> pv, keel::poly::roots(a, s_alloc));
+    KEEL_TRY_ASSIGN(const Array<c64> pv, stem::poly::roots(a, s_alloc));
     if (as<i32>(pv.size()) != n) {
         return ErrorCode::InvalidArgument;
     }
@@ -1292,4 +1294,4 @@ Result<KaiserOrdResult> kaiserord(ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64
     return out;
 }
 
-} // namespace keel::signal
+} // namespace stem::signal

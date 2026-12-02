@@ -1,11 +1,13 @@
-#include "keel/signal.h"
+#include "stem/signal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/fft.h"
 #include "keel/math.h"
 
-namespace keel::signal {
+using namespace keel;
+
+namespace stem::signal {
 
 namespace {
 
@@ -486,4 +488,4 @@ Result<i64> finddelay(ArrayRef<f64> x, ArrayRef<f64> y, i64 max_lag, Allocator* 
     return -best_lag;
 }
 
-} // namespace keel::signal
+} // namespace stem::signal
