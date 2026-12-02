@@ -25,7 +25,7 @@ bool solve_spd_or_lu(const f64* a_in, usize n, const f64* b_in, f64* x_out,
                     chol_ok = false;
                     break;
                 }
-                L[i * n + j] = sqrt(s);
+                L[i * n + j] = keel::sqrt(s);
             } else {
                 L[i * n + j] = s / L[j * n + j];
             }
@@ -50,9 +50,9 @@ bool solve_spd_or_lu(const f64* a_in, usize n, const f64* b_in, f64* x_out,
     for (usize i = 0; i < n; ++i) y[i] = b_in[i];
     for (usize k = 0; k < n; ++k) {
         usize piv = k;
-        f64 max_abs = abs(L[k * n + k]);
+        f64 max_abs = keel::abs(L[k * n + k]);
         for (usize i = k + 1; i < n; ++i) {
-            const f64 v = abs(L[i * n + k]);
+            const f64 v = keel::abs(L[i * n + k]);
             if (v > max_abs) {
                 max_abs = v;
                 piv = i;
@@ -63,7 +63,7 @@ bool solve_spd_or_lu(const f64* a_in, usize n, const f64* b_in, f64* x_out,
             keel::swap(y[k], y[piv]);
         }
         f64 diag = L[k * n + k];
-        if (abs(diag) < 1e-15) diag = (diag >= 0.0) ? 1e-15 : -1e-15;
+        if (keel::abs(diag) < 1e-15) diag = (diag >= 0.0) ? 1e-15 : -1e-15;
         for (usize i = k + 1; i < n; ++i) {
             const f64 factor = L[i * n + k] / diag;
             L[i * n + k] = 0.0;
@@ -76,30 +76,30 @@ bool solve_spd_or_lu(const f64* a_in, usize n, const f64* b_in, f64* x_out,
         f64 s = y[i];
         for (usize j = i + 1; j < n; ++j) s -= L[i * n + j] * x_out[j];
         f64 diag = L[i * n + i];
-        if (abs(diag) < 1e-15) diag = (diag >= 0.0) ? 1e-15 : -1e-15;
+        if (keel::abs(diag) < 1e-15) diag = (diag >= 0.0) ? 1e-15 : -1e-15;
         x_out[i] = s / diag;
     }
     return true;
 }
 
 inline f64 ic_real(f64 alpha, f64 w) noexcept {
-    return (abs(alpha) < 1e-15) ? w : (sin(alpha * w) / alpha);
+    return (keel::abs(alpha) < 1e-15) ? w : (keel::sin(alpha * w) / alpha);
 }
 
 inline f64 iclin_real(f64 alpha, f64 w, f64 w0) noexcept {
-    if (abs(alpha) < 1e-15) {
+    if (keel::abs(alpha) < 1e-15) {
         const f64 d = w - w0;
         return 0.5 * d * d;
     }
-    return (w - w0) * sin(alpha * w) / alpha + cos(alpha * w) / (alpha * alpha);
+    return (w - w0) * keel::sin(alpha * w) / alpha + keel::cos(alpha * w) / (alpha * alpha);
 }
 
 inline f64 is_real(f64 alpha, f64 w) noexcept {
-    return -cos(alpha * w) / alpha;
+    return -keel::cos(alpha * w) / alpha;
 }
 
 inline f64 islin_real(f64 alpha, f64 w, f64 w0) noexcept {
-    return -(w - w0) * cos(alpha * w) / alpha + sin(alpha * w) / (alpha * alpha);
+    return -(w - w0) * keel::cos(alpha * w) / alpha + keel::sin(alpha * w) / (alpha * alpha);
 }
 
 inline i32 next_pow2_i32(i32 v) noexcept {
@@ -110,7 +110,7 @@ inline i32 next_pow2_i32(i32 v) noexcept {
 
 inline f64 bary_eval(const f64* xk, const f64* yk, const f64* gk, usize m, f64 x) noexcept {
     for (usize k = 0; k < m; ++k) {
-        if (abs(x - xk[k]) < 1e-15) return yk[k];
+        if (keel::abs(x - xk[k]) < 1e-15) return yk[k];
     }
     f64 num = 0.0;
     f64 den = 0.0;
@@ -143,13 +143,13 @@ Error fir1_single(i32 order, f64 wn, bool highpass, MutArrayRef<f64> out_b) noex
     f64 gain = 0.0;
     for (usize i = 0; i < filt_len; ++i) {
         const f64 n = as<f64>(i) - half;
-        const f64 lp = (abs(n) < 1e-12) ? (wc / kPi) : (sin(wc * n) / (kPi * n));
-        const f64 ideal = highpass ? (((abs(n) < 1e-12) ? 1.0 : 0.0) - lp) : lp;
-        const f64 win = 0.54 - 0.46 * cos(kTau * as<f64>(i) / as<f64>(order));
+        const f64 lp = (keel::abs(n) < 1e-12) ? (wc / kPi) : (keel::sin(wc * n) / (kPi * n));
+        const f64 ideal = highpass ? (((keel::abs(n) < 1e-12) ? 1.0 : 0.0) - lp) : lp;
+        const f64 win = 0.54 - 0.46 * keel::cos(kTau * as<f64>(i) / as<f64>(order));
         out_b[i] = ideal * win;
-        gain += out_b[i] * cos(kPi * f0 * n);
+        gain += out_b[i] * keel::cos(kPi * f0 * n);
     }
-    if (abs(gain) > 1e-15) {
+    if (keel::abs(gain) > 1e-15) {
         for (usize i = 0; i < filt_len; ++i) out_b[i] /= gain;
     }
     return Error::ok();
@@ -190,8 +190,8 @@ Error fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, ArrayRef
         const f64 f_hi = edges[b + 1];
         for (usize i = 0; i < filt_len; ++i) {
             const f64 n = as<f64>(i) - half;
-            const f64 sr = (abs(n) < 1e-12) ? f_hi : (sin(kPi * f_hi * n) / (kPi * n));
-            const f64 sl = (abs(n) < 1e-12) ? f_lo : (sin(kPi * f_lo * n) / (kPi * n));
+            const f64 sr = (keel::abs(n) < 1e-12) ? f_hi : (keel::sin(kPi * f_hi * n) / (kPi * n));
+            const f64 sl = (keel::abs(n) < 1e-12) ? f_lo : (keel::sin(kPi * f_lo * n) / (kPi * n));
             out_b[i] += (sr - sl);
         }
     }
@@ -199,7 +199,7 @@ Error fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, ArrayRef
     for (usize i = 0; i < filt_len; ++i) {
         const f64 w =
             window.empty()
-                ? ((order == 0) ? 1.0 : (0.54 - 0.46 * cos(kTau * as<f64>(i) / as<f64>(order))))
+                ? ((order == 0) ? 1.0 : (0.54 - 0.46 * keel::cos(kTau * as<f64>(i) / as<f64>(order))))
                 : window[i];
         out_b[i] *= w;
     }
@@ -211,9 +211,9 @@ Error fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, ArrayRef
         }
         f64 gain = 0.0;
         for (usize i = 0; i < filt_len; ++i) {
-            gain += out_b[i] * cos(kPi * f0 * (as<f64>(i) - half));
+            gain += out_b[i] * keel::cos(kPi * f0 * (as<f64>(i) - half));
         }
-        if (abs(gain) > 1e-15) {
+        if (keel::abs(gain) > 1e-15) {
             for (usize i = 0; i < filt_len; ++i) out_b[i] /= gain;
         }
     }
@@ -261,10 +261,10 @@ Error fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
         const f64 df = f[i + 1] - f[i];
         i32 ne = 0;
         if (df == 0.0) {
-            nb = as<i32>(ceil(as<f64>(nb) - as<f64>(lap) / 2.0));
+            nb = as<i32>(keel::ceil(as<f64>(nb) - as<f64>(lap) / 2.0));
             ne = nb + lap;
         } else {
-            ne = as<i32>(floor(f[i + 1] * as<f64>(npt1)));
+            ne = as<i32>(keel::floor(f[i + 1] * as<f64>(npt1)));
         }
         if (nb < 1 || ne > npt1) return ErrorCode::InvalidArgument;
         for (i32 j = nb; j <= ne; ++j) {
@@ -279,7 +279,7 @@ Error fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
     const f64 dt = as<f64>(nn - 1) / 2.0;
     for (i32 k = 0; k <= npt; ++k) {
         const f64 phase = -kPi * dt * as<f64>(k) / as<f64>(npt);
-        h_half[as<usize>(k)] *= c64(cos(phase), sin(phase));
+        h_half[as<usize>(k)] *= c64(keel::cos(phase), keel::sin(phase));
     }
 
     const usize n_full = as<usize>(2 * npt);
@@ -293,7 +293,7 @@ Error fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
     for (i32 k = 0; k < nn; ++k) {
         const f64 w = window.empty()
                           ? ((nn == 1) ? 1.0
-                                       : (0.54 - 0.46 * cos(kTau * as<f64>(k) / as<f64>(nn - 1))))
+                                       : (0.54 - 0.46 * keel::cos(kTau * as<f64>(k) / as<f64>(nn - 1))))
                           : window[as<usize>(k)];
         out_b[as<usize>(k)] = spec[as<usize>(k)].real() * w;
     }
@@ -352,7 +352,7 @@ Error firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFty
             for (usize j = 0; j < K; ++j) {
                 const f64 aj = alpha[j];
                 const f64 sij = ai + aj;
-                const f64 dij = abs(ai - aj);
+                const f64 dij = keel::abs(ai - aj);
                 const f64 i_plus = ic_real(sij, w2) - ic_real(sij, w1);
                 const f64 i_minus = ic_real(dij, w2) - ic_real(dij, w1);
                 if (!anti_sym) Q[i * K + j] += wk * (i_minus + i_plus) / kTau;
@@ -480,7 +480,7 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
             f_band.pop_back();
         }
 
-        const bool diff_active = is_diff && abs(a2) >= 1e-4;
+        const bool diff_active = is_diff && keel::abs(a2) >= 1e-4;
         for (usize i = 0; i < f_band.size(); ++i) {
             const f64 f_norm = f_band[i];
             const f64 t = (bw > 0.0) ? ((f_norm - f1) / bw) : 0.0;
@@ -494,15 +494,15 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
                     break;
                 case kTypeII:
                     if (pt.w > kPi * 0.99999) continue;
-                    q_val = cos(0.5 * pt.w);
+                    q_val = keel::cos(0.5 * pt.w);
                     break;
                 case kTypeIII:
                     if (pt.w < kPi * 1e-5 || pt.w > kPi * 0.99999) continue;
-                    q_val = sin(pt.w);
+                    q_val = keel::sin(pt.w);
                     break;
                 case kTypeIV:
                     if (pt.w < kPi * 1e-5) continue;
-                    q_val = sin(0.5 * pt.w);
+                    q_val = keel::sin(0.5 * pt.w);
                     break;
             }
             f64 w_eff = wt;
@@ -542,7 +542,7 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
         usize assigned = 0;
         for (usize k = 0; k < num_bands; ++k) {
             const f64 bw = f[2 * k + 1] - f[2 * k];
-            const usize nb = max<usize>(2, as<usize>(round(as<f64>(n_extr) * bw / total_width)));
+            const usize nb = max<usize>(2, as<usize>(keel::round(as<f64>(n_extr) * bw / total_width)));
             per_band[k] = nb;
             assigned += nb;
         }
@@ -591,7 +591,7 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
     constexpr f64 kConvTol = 1e-9;
 
     auto compute_poly = [&]() noexcept {
-        for (usize k = 0; k < n_extr; ++k) xk[k] = cos(grid[extr[k]].w);
+        for (usize k = 0; k < n_extr; ++k) xk[k] = keel::cos(grid[extr[k]].w);
         for (usize k = 0; k < n_extr; ++k) {
             f64 prod = 1.0;
             for (usize j = 0; j < n_extr; ++j) {
@@ -640,7 +640,7 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
                 err_grid[i] = sg * delta;
                 continue;
             }
-            const f64 xi = cos(grid[i].w);
+            const f64 xi = keel::cos(grid[i].w);
             const f64 hi = bary_eval(xkp.data(), ckp.data(), gkp.data(), r, xi);
             err_grid[i] = grid[i].weight * (grid[i].d - hi);
         }
@@ -648,11 +648,11 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
         new_extr.clear();
         peaks.clear();
         for (usize i = 0; i < grid.size(); ++i) {
-            const f64 abs_e = abs(err_grid[i]);
+            const f64 abs_e = keel::abs(err_grid[i]);
             const bool same_l = (i > 0) && (grid[i - 1].band == grid[i].band);
             const bool same_r = (i + 1 < grid.size()) && (grid[i + 1].band == grid[i].band);
-            const f64 abs_l = same_l ? abs(err_grid[i - 1]) : -1.0;
-            const f64 abs_r = same_r ? abs(err_grid[i + 1]) : -1.0;
+            const f64 abs_l = same_l ? keel::abs(err_grid[i - 1]) : -1.0;
+            const f64 abs_r = same_r ? keel::abs(err_grid[i + 1]) : -1.0;
             const bool is_peak =
                 (!same_l || !same_r) ? (abs_e > 0.0) : ((abs_e > abs_l) && (abs_e >= abs_r));
             if (is_peak) peaks.push_back(i);
@@ -666,13 +666,13 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
             const f64 e_last = err_grid[new_extr.back()];
             const f64 e_cur = err_grid[idx];
             if ((e_cur >= 0.0) == (e_last >= 0.0)) {
-                if (abs(e_cur) > abs(e_last)) new_extr.back() = idx;
+                if (keel::abs(e_cur) > keel::abs(e_last)) new_extr.back() = idx;
             } else {
                 new_extr.push_back(idx);
             }
         }
         while (new_extr.size() > n_extr) {
-            if (abs(err_grid[new_extr.front()]) < abs(err_grid[new_extr.back()])) {
+            if (keel::abs(err_grid[new_extr.front()]) < keel::abs(err_grid[new_extr.back()])) {
                 new_extr.erase(0);
             } else {
                 new_extr.pop_back();
@@ -682,10 +682,10 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
 
         f64 max_e = 0.0;
         for (usize i = 0; i < grid.size(); ++i) {
-            const f64 v = abs(err_grid[i]);
+            const f64 v = keel::abs(err_grid[i]);
             if (v > max_e) max_e = v;
         }
-        const f64 d_abs = abs(delta);
+        const f64 d_abs = keel::abs(delta);
         const bool converged = (max_e - d_abs) < kConvTol * (d_abs > 0.0 ? d_abs : 1.0);
         for (usize k = 0; k < n_extr; ++k) extr[k] = new_extr[k];
         if (converged) break;
@@ -696,14 +696,14 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
     Array<f64> hs(L + 1, 0.0, s_alloc);
     for (usize m = 0; m <= L; ++m) {
         const f64 wm = kPi * as<f64>(m) / as<f64>(L);
-        hs[m] = bary_eval(xkp.data(), ckp.data(), gkp.data(), r, cos(wm));
+        hs[m] = bary_eval(xkp.data(), ckp.data(), gkp.data(), r, keel::cos(wm));
     }
 
     Array<f64> acoef(L + 1, 0.0, s_alloc);
     for (usize k = 0; k <= L; ++k) {
         f64 sum = 0.5 * hs[0] + 0.5 * hs[L] * ((k % 2 == 0) ? 1.0 : -1.0);
         for (usize m = 1; m < L; ++m) {
-            sum += hs[m] * cos(kPi * as<f64>(k) * as<f64>(m) / as<f64>(L));
+            sum += hs[m] * keel::cos(kPi * as<f64>(k) * as<f64>(m) / as<f64>(L));
         }
         const f64 ck_scale = (k == 0 || k == L) ? 2.0 : 1.0;
         acoef[k] = (2.0 / (as<f64>(L) * ck_scale)) * sum;
@@ -760,7 +760,7 @@ Result<f64> firpm(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, 
         for (usize i = 0; i <= as<usize>(order); ++i) out_b[i] = -out_b[i];
     }
 
-    return abs(delta);
+    return keel::abs(delta);
 }
 
 } // namespace stem::signal
