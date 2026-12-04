@@ -316,6 +316,278 @@ Error gausswin(f64 alpha, MutArrayRef<f64> out) noexcept {
     return Error::ok();
 }
 
+void rectwin(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    for (usize i = 0; i < n; ++i) {
+        out[i] = 1.0f;
+    }
+}
+
+void hann(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 denom = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        out[i] = as<f32>(0.5 * (1.0 - keel::cos(kTau * as<f64>(i) / denom)));
+    }
+}
+
+void hamming(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 denom = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        out[i] = as<f32>(0.54 - 0.46 * keel::cos(kTau * as<f64>(i) / denom));
+    }
+}
+
+void blackman(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 denom = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        const f64 x = kTau * as<f64>(i) / denom;
+        out[i] = as<f32>(0.42 - 0.5 * keel::cos(x) + 0.08 * keel::cos(2.0 * x));
+    }
+}
+
+void bartlett(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 half = as<f64>(n - 1) * 0.5;
+    for (usize i = 0; i < n; ++i) {
+        out[i] = as<f32>(1.0 - keel::abs((as<f64>(i) - half) / half));
+    }
+}
+
+void triang(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 mid = (as<f64>(n) - 1.0) * 0.5;
+    if ((n & usize{1}) == usize{0}) {
+        const f64 denom = as<f64>(n);
+        const f64 nm1 = as<f64>(n - 1);
+        for (usize i = 0; i < n; ++i) {
+            out[i] = as<f32>(1.0 - keel::abs((2.0 * as<f64>(i) - nm1) / denom));
+        }
+    } else {
+        const f64 denom = as<f64>(n + 1);
+        for (usize i = 0; i < n; ++i) {
+            out[i] = as<f32>(1.0 - keel::abs(2.0 * (as<f64>(i) - mid)) / denom);
+        }
+    }
+}
+
+Error kaiser(f64 beta, MutArrayRef<f32> out) noexcept {
+    if (!keel::is_finite(beta) || beta < 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = out.size();
+    if (n == 0) {
+        return Error::ok();
+    }
+    if (n == 1) {
+        out[0] = 1.0f;
+        return Error::ok();
+    }
+    const f64 ab = beta;
+    const f64 denom_s = bessel_i0_scaled(ab);
+    const f64 nm1 = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        const f64 alpha = 2.0 * as<f64>(i) / nm1 - 1.0;
+        const f64 inside = 1.0 - alpha * alpha;
+        const f64 arg = ab * keel::sqrt(inside > 0.0 ? inside : 0.0);
+        out[i] = as<f32>((bessel_i0_scaled(arg) / denom_s) * keel::exp(arg - ab));
+    }
+    return Error::ok();
+}
+
+Error tukeywin(f64 r, MutArrayRef<f32> out) noexcept {
+    if (!keel::is_finite(r)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = out.size();
+    if (n == 0) {
+        return Error::ok();
+    }
+    if (r < 0.0) r = 0.0;
+    if (r > 1.0) r = 1.0;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return Error::ok();
+    }
+    if (r == 0.0) {
+        for (usize i = 0; i < n; ++i) {
+            out[i] = 1.0f;
+        }
+        return Error::ok();
+    }
+    const f64 nm1 = as<f64>(n - 1);
+    const f64 t_edge = r * nm1 * 0.5;
+    for (usize i = 0; i < n; ++i) {
+        const f64 x = as<f64>(i);
+        if (x < t_edge) {
+            out[i] = as<f32>(0.5 * (1.0 + keel::cos(kPi * (x / t_edge - 1.0))));
+        } else if (x > nm1 - t_edge) {
+            out[i] = as<f32>(0.5 * (1.0 + keel::cos(kPi * ((x - nm1) / t_edge + 1.0))));
+        } else {
+            out[i] = 1.0f;
+        }
+    }
+    return Error::ok();
+}
+
+void flattopwin(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    constexpr f64 a0 = 0.21557895;
+    constexpr f64 a1 = 0.41663158;
+    constexpr f64 a2 = 0.277263158;
+    constexpr f64 a3 = 0.083578947;
+    constexpr f64 a4 = 0.006947368;
+    const f64 nm1 = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        const f64 x = kTau * as<f64>(i) / nm1;
+        out[i] = as<f32>(a0 - a1 * keel::cos(x) + a2 * keel::cos(2.0 * x) -
+                         a3 * keel::cos(3.0 * x) + a4 * keel::cos(4.0 * x));
+    }
+}
+
+void parzenwin(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 half = as<f64>(n) * 0.5;
+    const f64 mid = (as<f64>(n) - 1.0) * 0.5;
+    for (usize i = 0; i < n; ++i) {
+        const f64 dist = keel::abs(as<f64>(i) - mid);
+        const f64 r = dist / half;
+        if (dist <= half * 0.5) {
+            out[i] = as<f32>(1.0 - 6.0 * r * r + 6.0 * r * r * r);
+        } else {
+            const f64 t = 1.0 - r;
+            out[i] = as<f32>(2.0 * t * t * t);
+        }
+    }
+}
+
+void nuttallwin(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    constexpr f64 a0 = 0.3635819;
+    constexpr f64 a1 = 0.4891775;
+    constexpr f64 a2 = 0.1365995;
+    constexpr f64 a3 = 0.0106411;
+    const f64 nm1 = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        const f64 x = kTau * as<f64>(i) / nm1;
+        out[i] = as<f32>(a0 - a1 * keel::cos(x) + a2 * keel::cos(2.0 * x) -
+                         a3 * keel::cos(3.0 * x));
+    }
+}
+
+void blackmanharris(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    constexpr f64 a0 = 0.35875;
+    constexpr f64 a1 = 0.48829;
+    constexpr f64 a2 = 0.14128;
+    constexpr f64 a3 = 0.01168;
+    const f64 nm1 = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        const f64 x = kTau * as<f64>(i) / nm1;
+        out[i] = as<f32>(a0 - a1 * keel::cos(x) + a2 * keel::cos(2.0 * x) -
+                         a3 * keel::cos(3.0 * x));
+    }
+}
+
+void bohmanwin(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 half = (as<f64>(n) - 1.0) * 0.5;
+    for (usize i = 0; i < n; ++i) {
+        const f64 x = keel::abs((as<f64>(i) - half) / half);
+        if (x >= 1.0) {
+            out[i] = 0.0f;
+        } else {
+            out[i] = as<f32>((1.0 - x) * keel::cos(kPi * x) + keel::sin(kPi * x) / kPi);
+        }
+    }
+}
+
+void barthannwin(MutArrayRef<f32> out) noexcept {
+    const usize n = out.size();
+    if (n == 0) return;
+    if (n == 1) {
+        out[0] = 1.0f;
+        return;
+    }
+    const f64 nm1 = as<f64>(n - 1);
+    for (usize i = 0; i < n; ++i) {
+        const f64 t = as<f64>(i) / nm1 - 0.5;
+        out[i] = as<f32>(0.62 - 0.48 * keel::abs(t) + 0.38 * keel::cos(kTau * t));
+    }
+}
+
+Error gausswin(f64 alpha, MutArrayRef<f32> out) noexcept {
+    if (!keel::is_finite(alpha) || !(alpha > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = out.size();
+    if (n == 0) {
+        return Error::ok();
+    }
+    if (n == 1) {
+        out[0] = 1.0f;
+        return Error::ok();
+    }
+    const f64 half = as<f64>(n - 1) * 0.5;
+    for (usize i = 0; i < n; ++i) {
+        const f64 v = (as<f64>(i) - half) / half;
+        out[i] = as<f32>(keel::exp(-0.5 * (alpha * v) * (alpha * v)));
+    }
+    return Error::ok();
+}
+
 Error chebwin(f64 at_db, MutArrayRef<f64> out, Allocator* alloc) {
     if (!keel::is_finite(at_db) || !(at_db > 0.0)) {
         return ErrorCode::InvalidArgument;

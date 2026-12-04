@@ -31,6 +31,28 @@ Error hilbert(ArrayRef<f64> x, MutArrayRef<c64> out, Allocator* alloc) {
     return Error::ok();
 }
 
+Error hilbert(ArrayRef<f32> x, MutArrayRef<c32> out, Allocator* alloc) {
+    const usize n = x.size();
+    if (out.size() < n) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (n == 0) {
+        return Error::ok();
+    }
+    MutArrayRef<c32> buf = out.slice(0, n);
+    KEEL_TRY(keel::fft::fft_1d_real(x, buf, alloc));
+
+    for (usize i = 1; i < (n + 1) / 2; ++i) {
+        buf[i] *= 2.0f;
+    }
+    for (usize i = n / 2 + 1; i < n; ++i) {
+        buf[i] = c32(0.0f, 0.0f);
+    }
+
+    KEEL_TRY(keel::fft::ifft_1d_inplace(buf, keel::fft::FftNormalization::Backward, alloc));
+    return Error::ok();
+}
+
 Error envelope_analytic(ArrayRef<f64> x, MutArrayRef<f64> upper, MutArrayRef<f64> lower,
                         Allocator* alloc) {
     const usize n = x.size();

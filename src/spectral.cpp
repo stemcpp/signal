@@ -98,9 +98,10 @@ Error cross_welch_impl(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, u
     return Error::ok();
 }
 
-template <typename SampleT>
-Error stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap, usize nfft,
-                StftRange range, MutMatRef<c64> s, Allocator* alloc) {
+template <typename SampleT, typename RealT>
+Error stft_impl(ArrayRef<SampleT> x, ArrayRef<RealT> window, usize noverlap, usize nfft,
+                StftRange range, MutMatRef<keel::Complex<RealT>> s, Allocator* alloc) {
+    using C = keel::Complex<RealT>;
     const usize n = x.size();
     const usize m = window.size();
     if (m == 0 || m > n || noverlap >= m || nfft < m) {
@@ -116,21 +117,22 @@ Error stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap, usize
     }
 
     const usize c_shift = ((nfft % 2) == 0) ? (nfft / 2 + 1) : ((nfft + 1) / 2);
+    const C z0(as<RealT>(0), as<RealT>(0));
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<c64> frame(nfft, c64(0.0, 0.0), scratch.allocator());
-    c64* s_ptr = s.data();
+    Array<C> frame(nfft, z0, scratch.allocator());
+    C* s_ptr = s.data();
     for (usize k = 0; k < k_frames; ++k) {
         const usize start = k * hop;
         for (usize i = 0; i < m; ++i) {
-            if constexpr (IsSame<SampleT, c64>) {
+            if constexpr (IsSame<SampleT, C>) {
                 frame[i] = x[start + i] * window[i];
             } else {
-                frame[i] = c64(x[start + i] * window[i], 0.0);
+                frame[i] = C(x[start + i] * window[i], as<RealT>(0));
             }
         }
         for (usize i = m; i < nfft; ++i) {
-            frame[i] = c64(0.0, 0.0);
+            frame[i] = z0;
         }
         KEEL_TRY(keel::fft::fft_1d_inplace(frame.as_mut_ref(), keel::fft::FftNormalization::Backward,
                                            scratch.allocator()));
@@ -142,6 +144,76 @@ Error stft_impl(ArrayRef<SampleT> x, ArrayRef<f64> window, usize noverlap, usize
             for (usize r = 0; r < out_rows; ++r) {
                 s_ptr[k * out_rows + r] = frame[r];
             }
+        }
+    }
+    return Error::ok();
+}
+
+template <typename RealT>
+Error istft_impl(MatRef<keel::Complex<RealT>> s, ArrayRef<RealT> window, usize noverlap, usize nfft,
+                 StftRange range, MutArrayRef<RealT> x_out, Allocator* alloc) {
+    using C = keel::Complex<RealT>;
+    const usize m = window.size();
+    if (m == 0 || noverlap >= m || nfft < m || s.empty()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize in_rows = s.rows();
+    const usize n_frames = s.cols();
+    const bool is_one_sided = (range == StftRange::OneSided);
+    const bool is_centered = (range == StftRange::Centered);
+    if (!is_one_sided && in_rows != nfft) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (is_one_sided && in_rows != nfft / 2 + 1) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize hop = m - noverlap;
+    const usize n_out = (n_frames - 1) * hop + m;
+    if (x_out.size() < n_out) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize inv_c_shift = nfft - (((nfft % 2) == 0) ? (nfft / 2 + 1) : ((nfft + 1) / 2));
+
+    for (usize i = 0; i < n_out; ++i) {
+        x_out[i] = as<RealT>(0);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> wnorm(n_out, 0.0, scratch.allocator());
+    Array<C> fcol(nfft, C(as<RealT>(0), as<RealT>(0)), scratch.allocator());
+    const C* s_ptr = s.data();
+
+    for (usize k = 0; k < n_frames; ++k) {
+        if (is_one_sided) {
+            for (usize r = 0; r < in_rows; ++r) {
+                fcol[r] = s_ptr[k * in_rows + r];
+            }
+            for (usize r = 1; r < nfft - in_rows + 1; ++r) {
+                fcol[nfft - r] = keel::conj(fcol[r]);
+            }
+        } else if (is_centered) {
+            for (usize r = 0; r < nfft; ++r) {
+                fcol[r] = s_ptr[k * in_rows + ((r + inv_c_shift) % nfft)];
+            }
+        } else {
+            for (usize r = 0; r < nfft; ++r) {
+                fcol[r] = s_ptr[k * in_rows + r];
+            }
+        }
+        KEEL_TRY(keel::fft::ifft_1d_inplace(fcol.as_mut_ref(),
+                                            keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
+        const usize start = k * hop;
+        for (usize i = 0; i < m; ++i) {
+            const f64 wi = as<f64>(window[i]);
+            x_out[start + i] = as<RealT>(as<f64>(x_out[start + i]) + wi * as<f64>(fcol[i].real()));
+            wnorm[start + i] += wi * wi;
+        }
+    }
+
+    for (usize i = 0; i < n_out; ++i) {
+        if (wnorm[i] > 0.0) {
+            x_out[i] = as<RealT>(as<f64>(x_out[i]) / wnorm[i]);
         }
     }
     return Error::ok();
@@ -545,79 +617,32 @@ Error spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize n
 
 Error stft(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
            MutMatRef<c64> s, Allocator* alloc) {
-    return stft_impl(x, window, noverlap, nfft, range, s, alloc);
+    return stft_impl<f64, f64>(x, window, noverlap, nfft, range, s, alloc);
 }
 
 Error stft(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
            MutMatRef<c64> s, Allocator* alloc) {
-    return stft_impl(x, window, noverlap, nfft, range, s, alloc);
+    return stft_impl<c64, f64>(x, window, noverlap, nfft, range, s, alloc);
+}
+
+Error stft(ArrayRef<f32> x, ArrayRef<f32> window, usize noverlap, usize nfft, StftRange range,
+           MutMatRef<c32> s, Allocator* alloc) {
+    return stft_impl<f32, f32>(x, window, noverlap, nfft, range, s, alloc);
+}
+
+Error stft(ArrayRef<c32> x, ArrayRef<f32> window, usize noverlap, usize nfft, StftRange range,
+           MutMatRef<c32> s, Allocator* alloc) {
+    return stft_impl<c32, f32>(x, window, noverlap, nfft, range, s, alloc);
 }
 
 Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
             MutArrayRef<f64> x_out, Allocator* alloc) {
-    const usize m = window.size();
-    if (m == 0 || noverlap >= m || nfft < m || s.empty()) {
-        return ErrorCode::InvalidArgument;
-    }
-    const usize in_rows = s.rows();
-    const usize n_frames = s.cols();
-    const bool is_one_sided = (range == StftRange::OneSided);
-    const bool is_centered = (range == StftRange::Centered);
-    if (!is_one_sided && in_rows != nfft) {
-        return ErrorCode::InvalidArgument;
-    }
-    if (is_one_sided && in_rows != nfft / 2 + 1) {
-        return ErrorCode::InvalidArgument;
-    }
-    const usize hop = m - noverlap;
-    const usize n_out = (n_frames - 1) * hop + m;
-    if (x_out.size() < n_out) {
-        return ErrorCode::InvalidArgument;
-    }
+    return istft_impl<f64>(s, window, noverlap, nfft, range, x_out, alloc);
+}
 
-    const usize inv_c_shift = nfft - (((nfft % 2) == 0) ? (nfft / 2 + 1) : ((nfft + 1) / 2));
-
-    for (usize i = 0; i < n_out; ++i) {
-        x_out[i] = 0.0;
-    }
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> wnorm(n_out, 0.0, scratch.allocator());
-    Array<c64> fcol(nfft, c64(0.0, 0.0), scratch.allocator());
-    const c64* s_ptr = s.data();
-
-    for (usize k = 0; k < n_frames; ++k) {
-        if (is_one_sided) {
-            for (usize r = 0; r < in_rows; ++r) {
-                fcol[r] = s_ptr[k * in_rows + r];
-            }
-            for (usize r = 1; r < nfft - in_rows + 1; ++r) {
-                fcol[nfft - r] = keel::conj(fcol[r]);
-            }
-        } else if (is_centered) {
-            for (usize r = 0; r < nfft; ++r) {
-                fcol[r] = s_ptr[k * in_rows + ((r + inv_c_shift) % nfft)];
-            }
-        } else {
-            for (usize r = 0; r < nfft; ++r) {
-                fcol[r] = s_ptr[k * in_rows + r];
-            }
-        }
-        KEEL_TRY(keel::fft::ifft_1d_inplace(fcol.as_mut_ref(),
-                                            keel::fft::FftNormalization::Backward,
-                                            scratch.allocator()));
-        const usize start = k * hop;
-        for (usize i = 0; i < m; ++i) {
-            x_out[start + i] += window[i] * fcol[i].real();
-            wnorm[start + i] += window[i] * window[i];
-        }
-    }
-
-    for (usize i = 0; i < n_out; ++i) {
-        if (wnorm[i] > 0.0) {
-            x_out[i] /= wnorm[i];
-        }
-    }
-    return Error::ok();
+Error istft(MatRef<c32> s, ArrayRef<f32> window, usize noverlap, usize nfft, StftRange range,
+            MutArrayRef<f32> x_out, Allocator* alloc) {
+    return istft_impl<f32>(s, window, noverlap, nfft, range, x_out, alloc);
 }
 
 Result<ColaResult> iscola(ArrayRef<f64> window, usize noverlap, bool wola, Allocator* alloc) {

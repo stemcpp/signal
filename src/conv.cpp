@@ -27,9 +27,8 @@ bool should_use_fft_conv(usize na, usize nb) noexcept {
     return direct > fft_cost;
 }
 
-} // namespace
-
-Error conv_1d(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out) noexcept {
+template <typename T>
+Error conv_1d_direct_impl(ArrayRef<T> a, ArrayRef<T> b, MutArrayRef<T> out) noexcept {
     const usize na = a.size();
     const usize nb = b.size();
     if (na == 0 || nb == 0) {
@@ -39,16 +38,35 @@ Error conv_1d(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out) noexcept {
     if (out.size() < nc) {
         return ErrorCode::InvalidArgument;
     }
+    const T z{};
     for (usize k = 0; k < nc; ++k) {
-        out[k] = 0.0;
+        out[k] = z;
     }
     for (usize i = 0; i < na; ++i) {
-        const f64 ai = a[i];
+        const T ai = a[i];
         for (usize j = 0; j < nb; ++j) {
             out[i + j] += ai * b[j];
         }
     }
     return Error::ok();
+}
+
+} // namespace
+
+Error conv_1d(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out) noexcept {
+    return conv_1d_direct_impl(a, b, out);
+}
+
+Error conv_1d(ArrayRef<f32> a, ArrayRef<f32> b, MutArrayRef<f32> out) noexcept {
+    return conv_1d_direct_impl(a, b, out);
+}
+
+Error conv_1d(ArrayRef<c64> a, ArrayRef<c64> b, MutArrayRef<c64> out) noexcept {
+    return conv_1d_direct_impl(a, b, out);
+}
+
+Error conv_1d(ArrayRef<c32> a, ArrayRef<c32> b, MutArrayRef<c32> out) noexcept {
+    return conv_1d_direct_impl(a, b, out);
 }
 
 Error conv_2d(MatRef<f64> a, MatRef<f64> b, MutMatRef<f64> out) noexcept {
@@ -109,6 +127,84 @@ Error conv_1d_auto(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out, Alloc
     for (usize k = 0; k < nhalf; ++k) af[k] *= bf[k];
     KEEL_TRY(keel::fft::irfft_1d(af.as_ref(), nfft, ap.as_mut_ref(), scratch.allocator()));
     for (usize i = 0; i < nc; ++i) out[i] = ap[i];
+    return Error::ok();
+}
+
+Error conv_1d_auto(ArrayRef<f32> a, ArrayRef<f32> b, MutArrayRef<f32> out, Allocator* alloc) {
+    const usize na = a.size();
+    const usize nb = b.size();
+    if (na == 0 || nb == 0) return Error::ok();
+    const usize nc = na + nb - 1;
+    if (out.size() < nc) return ErrorCode::InvalidArgument;
+    if (!should_use_fft_conv(na, nb)) {
+        return conv_1d(a, b, out);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const usize nfft = conv_next_pow2(nc);
+    const usize nhalf = nfft / 2 + 1;
+    Array<f32> ap(nfft, 0.0f, scratch.allocator());
+    Array<f32> bp(nfft, 0.0f, scratch.allocator());
+    for (usize i = 0; i < na; ++i) ap[i] = a[i];
+    for (usize i = 0; i < nb; ++i) bp[i] = b[i];
+    Array<c32> af(nhalf, c32(0.0f, 0.0f), scratch.allocator());
+    Array<c32> bf(nhalf, c32(0.0f, 0.0f), scratch.allocator());
+    KEEL_TRY(keel::fft::rfft_1d(ap.as_ref(), af.as_mut_ref(), scratch.allocator()));
+    KEEL_TRY(keel::fft::rfft_1d(bp.as_ref(), bf.as_mut_ref(), scratch.allocator()));
+    for (usize k = 0; k < nhalf; ++k) af[k] *= bf[k];
+    KEEL_TRY(keel::fft::irfft_1d(af.as_ref(), nfft, ap.as_mut_ref(), scratch.allocator()));
+    for (usize i = 0; i < nc; ++i) out[i] = ap[i];
+    return Error::ok();
+}
+
+Error conv_1d_auto(ArrayRef<c64> a, ArrayRef<c64> b, MutArrayRef<c64> out, Allocator* alloc) {
+    const usize na = a.size();
+    const usize nb = b.size();
+    if (na == 0 || nb == 0) return Error::ok();
+    const usize nc = na + nb - 1;
+    if (out.size() < nc) return ErrorCode::InvalidArgument;
+    if (!should_use_fft_conv(na, nb)) {
+        return conv_1d(a, b, out);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const usize nfft = conv_next_pow2(nc);
+    Array<c64> af(nfft, c64(0.0, 0.0), scratch.allocator());
+    Array<c64> bf(nfft, c64(0.0, 0.0), scratch.allocator());
+    for (usize i = 0; i < na; ++i) af[i] = a[i];
+    for (usize i = 0; i < nb; ++i) bf[i] = b[i];
+    KEEL_TRY(keel::fft::fft_1d_inplace(af.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
+    KEEL_TRY(keel::fft::fft_1d_inplace(bf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
+    for (usize k = 0; k < nfft; ++k) af[k] *= bf[k];
+    KEEL_TRY(keel::fft::ifft_1d_inplace(af.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                        scratch.allocator()));
+    for (usize i = 0; i < nc; ++i) out[i] = af[i];
+    return Error::ok();
+}
+
+Error conv_1d_auto(ArrayRef<c32> a, ArrayRef<c32> b, MutArrayRef<c32> out, Allocator* alloc) {
+    const usize na = a.size();
+    const usize nb = b.size();
+    if (na == 0 || nb == 0) return Error::ok();
+    const usize nc = na + nb - 1;
+    if (out.size() < nc) return ErrorCode::InvalidArgument;
+    if (!should_use_fft_conv(na, nb)) {
+        return conv_1d(a, b, out);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const usize nfft = conv_next_pow2(nc);
+    Array<c32> af(nfft, c32(0.0f, 0.0f), scratch.allocator());
+    Array<c32> bf(nfft, c32(0.0f, 0.0f), scratch.allocator());
+    for (usize i = 0; i < na; ++i) af[i] = a[i];
+    for (usize i = 0; i < nb; ++i) bf[i] = b[i];
+    KEEL_TRY(keel::fft::fft_1d_inplace(af.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
+    KEEL_TRY(keel::fft::fft_1d_inplace(bf.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                       scratch.allocator()));
+    for (usize k = 0; k < nfft; ++k) af[k] *= bf[k];
+    KEEL_TRY(keel::fft::ifft_1d_inplace(af.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                        scratch.allocator()));
+    for (usize i = 0; i < nc; ++i) out[i] = af[i];
     return Error::ok();
 }
 
@@ -209,9 +305,8 @@ Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, MutArrayRef<f64> r_out, MutArrayRe
     }
     if (nc == 0) return Error::ok();
 
-    const i64 max_lag = as<i64>(max_len) - 1;
     ArenaTemp scratch = keel::get_scratch(alloc);
-    if (should_use_fft_conv(max_len, max_len)) {
+    if (should_use_fft_conv(nx, ny)) {
         const usize nfft = conv_next_pow2(nc);
         const usize nhalf = nfft / 2 + 1;
         Array<f64> xp(nfft, 0.0, scratch.allocator());
@@ -224,7 +319,7 @@ Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, MutArrayRef<f64> r_out, MutArrayRe
         KEEL_TRY(keel::fft::rfft_1d(yp.as_ref(), yf.as_mut_ref(), scratch.allocator()));
         for (usize k = 0; k < nhalf; ++k) xf[k] *= keel::conj(yf[k]);
         KEEL_TRY(keel::fft::irfft_1d(xf.as_ref(), nfft, xp.as_mut_ref(), scratch.allocator()));
-        const usize neg_lags = as<usize>(max_lag);
+        const usize neg_lags = max_len - 1;
         for (usize i = 0; i < neg_lags; ++i) r_out[i] = xp[nfft - neg_lags + i];
         for (usize i = 0; i <= neg_lags; ++i) r_out[neg_lags + i] = xp[i];
     } else {
@@ -239,8 +334,9 @@ Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, MutArrayRef<f64> r_out, MutArrayRe
     }
 
     if (!lags_out.empty()) {
+        const i64 lag_span = as<i64>(max_len) - 1;
         for (usize i = 0; i < nc; ++i) {
-            lags_out[i] = as<f64>(as<i64>(i) - max_lag);
+            lags_out[i] = as<f64>(as<i64>(i) - lag_span);
         }
     }
     return Error::ok();
@@ -257,8 +353,7 @@ Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, MutArrayRef<c64> r_out, MutArrayRe
     }
     if (nc == 0) return Error::ok();
 
-    const i64 max_lag = as<i64>(max_len) - 1;
-    if (should_use_fft_conv(max_len, max_len)) {
+    if (should_use_fft_conv(nx, ny)) {
         ArenaTemp scratch = keel::get_scratch(alloc);
         const usize nfft = conv_next_pow2(nc);
         Array<c64> fx(nfft, c64(0.0, 0.0), scratch.allocator());
@@ -272,10 +367,11 @@ Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, MutArrayRef<c64> r_out, MutArrayRe
         for (usize k = 0; k < nfft; ++k) fx[k] *= keel::conj(fy[k]);
         KEEL_TRY(keel::fft::ifft_1d_inplace(fx.as_mut_ref(), keel::fft::FftNormalization::Backward,
                                             scratch.allocator()));
-        const usize neg_lags = as<usize>(max_lag);
+        const usize neg_lags = max_len - 1;
         for (usize i = 0; i < neg_lags; ++i) r_out[i] = fx[nfft - neg_lags + i];
         for (usize i = 0; i <= neg_lags; ++i) r_out[neg_lags + i] = fx[i];
     } else {
+        const i64 max_lag = as<i64>(max_len) - 1;
         for (i64 m = -max_lag; m <= max_lag; ++m) {
             c64 acc(0.0, 0.0);
             for (usize n = 0; n < max_len; ++n) {
@@ -288,8 +384,9 @@ Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, MutArrayRef<c64> r_out, MutArrayRe
         }
     }
     if (!lags_out.empty()) {
+        const i64 lag_span = as<i64>(max_len) - 1;
         for (usize i = 0; i < nc; ++i) {
-            lags_out[i] = as<f64>(as<i64>(i) - max_lag);
+            lags_out[i] = as<f64>(as<i64>(i) - lag_span);
         }
     }
     return Error::ok();

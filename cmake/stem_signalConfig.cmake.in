@@ -4,6 +4,9 @@ include(CMakeFindDependencyMacro)
 find_dependency(keel)
 find_dependency(keel_fft)
 find_dependency(stem_poly)
+if(@STEM_SIGNAL_WITH_HIGHWAY@)
+    find_dependency(hwy)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/stem_signalTargets.cmake")
 

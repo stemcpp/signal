@@ -18,8 +18,10 @@ using keel::Allocator;
 using keel::Array;
 using keel::ArrayRef;
 using keel::ByteRef;
+using keel::c32;
 using keel::c64;
 using keel::Error;
+using keel::f32;
 using keel::f64;
 using keel::i32;
 using keel::i64;
@@ -33,12 +35,31 @@ using keel::Optional;
 using keel::Result;
 using keel::StaticArray;
 using keel::u8;
+using keel::u32;
+using keel::u64;
 using keel::usize;
 
 struct BiquadState {
     f64 s1 = 0.0;
     f64 s2 = 0.0;
 };
+
+struct BiquadStateF32 {
+    f32 s1 = 0.0f;
+    f32 s2 = 0.0f;
+};
+
+template <typename T>
+struct BiquadCoeffs {
+    T b0 = keel::as<T>(1);
+    T b1 = keel::as<T>(0);
+    T b2 = keel::as<T>(0);
+    T a1 = keel::as<T>(0);
+    T a2 = keel::as<T>(0);
+};
+
+using BiquadCoeffsF64 = BiquadCoeffs<f64>;
+using BiquadCoeffsF32 = BiquadCoeffs<f32>;
 
 enum class FwhtOrdering : u8 {
     Sequency = 0,
@@ -93,6 +114,22 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 // Gaussian window: returns InvalidArgument if alpha <= 0.
 [[nodiscard]] Error gausswin(f64 alpha, MutArrayRef<f64> out) noexcept;
 
+void rectwin(MutArrayRef<f32> out) noexcept;
+void hann(MutArrayRef<f32> out) noexcept;
+void hamming(MutArrayRef<f32> out) noexcept;
+void blackman(MutArrayRef<f32> out) noexcept;
+void bartlett(MutArrayRef<f32> out) noexcept;
+void triang(MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error kaiser(f64 beta, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error tukeywin(f64 r, MutArrayRef<f32> out) noexcept;
+void flattopwin(MutArrayRef<f32> out) noexcept;
+void parzenwin(MutArrayRef<f32> out) noexcept;
+void nuttallwin(MutArrayRef<f32> out) noexcept;
+void blackmanharris(MutArrayRef<f32> out) noexcept;
+void bohmanwin(MutArrayRef<f32> out) noexcept;
+void barthannwin(MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error gausswin(f64 alpha, MutArrayRef<f32> out) noexcept;
+
 // Dolph-Chebyshev window with `at_db` dB sidelobe attenuation (> 0).
 [[nodiscard]] Error chebwin(f64 at_db, MutArrayRef<f64> out, Allocator* alloc = nullptr);
 
@@ -113,38 +150,151 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 // Direct 1D linear convolution.
 // Requires `out.size() >= a.size() + b.size() - 1` when both inputs are non-empty.
 [[nodiscard]] Error conv_1d(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error conv_1d(ArrayRef<f32> a, ArrayRef<f32> b, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error conv_1d(ArrayRef<c64> a, ArrayRef<c64> b, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error conv_1d(ArrayRef<c32> a, ArrayRef<c32> b, MutArrayRef<c32> out) noexcept;
 
 // Direct 2D linear convolution (column-major `m x n` and `p x q` -> `(m+p-1) x (n+q-1)`).
 [[nodiscard]] Error conv_2d(MatRef<f64> a, MatRef<f64> b, MutMatRef<f64> out) noexcept;
 
 // ============================================================================
-// IIR, Biquad & Second-Order Sections (SOS) Filtering
+// FIR, IIR, Biquad, RBJ Audio EQ & Second-Order Sections (SOS) Filtering
 // ============================================================================
 
+struct SosResult;
+struct SosResultF32;
+
+// Highway SIMD-accelerated causal FIR filter (`y.size() >= x.size()`).
+// Optional `zi` / `zf` have length `b.size() - 1` matching `filter_df2t` (`a = [1]`) state layout.
+[[nodiscard]] Error fir_filter(ArrayRef<f64> b, ArrayRef<f64> x, MutArrayRef<f64> y,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<f64> b, ArrayRef<f64> x, ArrayRef<f64> zi,
+                               MutArrayRef<f64> y, MutArrayRef<f64> zf = {},
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<f32> b, ArrayRef<f32> x, MutArrayRef<f32> y,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<f32> b, ArrayRef<f32> x, ArrayRef<f32> zi,
+                               MutArrayRef<f32> y, MutArrayRef<f32> zf = {},
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<c64> b, ArrayRef<c64> x, MutArrayRef<c64> y,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<c64> b, ArrayRef<c64> x, ArrayRef<c64> zi,
+                               MutArrayRef<c64> y, MutArrayRef<c64> zf = {},
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<c32> b, ArrayRef<c32> x, MutArrayRef<c32> y,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<c32> b, ArrayRef<c32> x, ArrayRef<c32> zi,
+                               MutArrayRef<c32> y, MutArrayRef<c32> zf = {},
+                               Allocator* alloc = nullptr);
+// Mixed real FIR taps over complex IQ signal.
+[[nodiscard]] Error fir_filter(ArrayRef<f64> b, ArrayRef<c64> x, MutArrayRef<c64> y,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<f64> b, ArrayRef<c64> x, ArrayRef<c64> zi,
+                               MutArrayRef<c64> y, MutArrayRef<c64> zf = {},
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<f32> b, ArrayRef<c32> x, MutArrayRef<c32> y,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error fir_filter(ArrayRef<f32> b, ArrayRef<c32> x, ArrayRef<c32> zi,
+                               MutArrayRef<c32> y, MutArrayRef<c32> zf = {},
+                               Allocator* alloc = nullptr);
+
 // Direct-Form-II-transposed IIR filter (assumes `a` is normalized: `a[0] == 1`).
+// Automatically dispatches to the SIMD FIR kernel when `a.size() == 1 && a[0] == 1`.
 // Writes `x.size()` samples into `y` (`y.size() >= x.size()`).
 [[nodiscard]] Error filter_df2t(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x,
                                 MutArrayRef<f64> y, Allocator* alloc = nullptr);
 [[nodiscard]] Error filter_df2t(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x,
                                 ArrayRef<f64> zi, MutArrayRef<f64> y, MutArrayRef<f64> zf = {},
                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t(ArrayRef<f32> b, ArrayRef<f32> a, ArrayRef<f32> x,
+                                MutArrayRef<f32> y, Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t(ArrayRef<f32> b, ArrayRef<f32> a, ArrayRef<f32> x,
+                                ArrayRef<f32> zi, MutArrayRef<f32> y, MutArrayRef<f32> zf = {},
+                                Allocator* alloc = nullptr);
 [[nodiscard]] Error filter_df2t(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x,
                                 MutArrayRef<c64> y, Allocator* alloc = nullptr);
 [[nodiscard]] Error filter_df2t(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x,
                                 ArrayRef<c64> zi, MutArrayRef<c64> y, MutArrayRef<c64> zf = {},
                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t(ArrayRef<c32> b, ArrayRef<c32> a, ArrayRef<c32> x,
+                                MutArrayRef<c32> y, Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t(ArrayRef<c32> b, ArrayRef<c32> a, ArrayRef<c32> x,
+                                ArrayRef<c32> zi, MutArrayRef<c32> y, MutArrayRef<c32> zf = {},
+                                Allocator* alloc = nullptr);
 
 // Single biquad section DF2T recurrence with zero initial state (`y.size() >= x.size()`).
 [[nodiscard]] Error biquad_df2t(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2, ArrayRef<f64> x,
                                 MutArrayRef<f64> y) noexcept;
+[[nodiscard]] Error biquad_df2t(f32 b0, f32 b1, f32 b2, f32 a1, f32 a2, ArrayRef<f32> x,
+                                MutArrayRef<f32> y) noexcept;
+[[nodiscard]] Error biquad_df2t(const BiquadCoeffs<f64>& c, ArrayRef<f64> x,
+                                MutArrayRef<f64> y) noexcept;
+[[nodiscard]] Error biquad_df2t(const BiquadCoeffs<f32>& c, ArrayRef<f32> x,
+                                MutArrayRef<f32> y) noexcept;
 
 // Single biquad section DF2T recurrence with explicit initial state; returns final state.
 [[nodiscard]] Result<BiquadState> biquad_df2t_state(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2,
                                                     ArrayRef<f64> x, BiquadState init_state,
                                                     MutArrayRef<f64> y) noexcept;
+[[nodiscard]] Result<BiquadStateF32> biquad_df2t_state(f32 b0, f32 b1, f32 b2, f32 a1, f32 a2,
+                                                       ArrayRef<f32> x, BiquadStateF32 init_state,
+                                                       MutArrayRef<f32> y) noexcept;
+[[nodiscard]] Result<BiquadState> biquad_df2t_state(const BiquadCoeffs<f64>& c, ArrayRef<f64> x,
+                                                    BiquadState init_state,
+                                                    MutArrayRef<f64> y) noexcept;
+[[nodiscard]] Result<BiquadStateF32> biquad_df2t_state(const BiquadCoeffs<f32>& c, ArrayRef<f32> x,
+                                                       BiquadStateF32 init_state,
+                                                       MutArrayRef<f32> y) noexcept;
 
 // Steady-state unit-input initial conditions for one normalized biquad section.
 [[nodiscard]] BiquadState biquad_zi(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2) noexcept;
+[[nodiscard]] BiquadStateF32 biquad_zi(f32 b0, f32 b1, f32 b2, f32 a1, f32 a2) noexcept;
+[[nodiscard]] BiquadState biquad_zi(const BiquadCoeffs<f64>& c) noexcept;
+[[nodiscard]] BiquadStateF32 biquad_zi(const BiquadCoeffs<f32>& c) noexcept;
+
+// RBJ Audio EQ Cookbook biquad coefficient synthesis (`fs_hz > 0`, `0 < freq_hz < 0.5 * fs_hz`, `q > 0`).
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_lowpass(T freq_hz, T fs_hz, T q) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_highpass(T freq_hz, T fs_hz, T q) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_bandpass_skirt(T freq_hz, T fs_hz, T q) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_bandpass_peak(T freq_hz, T fs_hz, T q) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_notch(T freq_hz, T fs_hz, T q) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_allpass(T freq_hz, T fs_hz, T q) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_peaking_db(T freq_hz, T fs_hz, T q,
+                                                        T gain_db) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_lowshelf_db(T freq_hz, T fs_hz, T slope_or_q,
+                                                         T gain_db) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_highshelf_db(T freq_hz, T fs_hz, T slope_or_q,
+                                                          T gain_db) noexcept;
+
+template <typename T = f64>
+    requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
+[[nodiscard]] Result<BiquadCoeffs<T>> biquad_dc_block(T pole_r = keel::as<T>(0.995)) noexcept;
 
 // Apply an `L x 6` column-major SOS cascade to `x`, writing `x.size()` samples to `y`.
 // Optional `zi` / `zf` have length `>= 2 * L` (interleaved `(s1, s2)` per section) or empty.
@@ -153,9 +303,31 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error sosfilt(MatRef<f64> sos, ArrayRef<f64> x, ArrayRef<f64> zi,
                             MutArrayRef<f64> y, MutArrayRef<f64> zf = {},
                             Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfilt(MatRef<f32> sos, ArrayRef<f32> x, MutArrayRef<f32> y,
+                            Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfilt(MatRef<f32> sos, ArrayRef<f32> x, ArrayRef<f32> zi,
+                            MutArrayRef<f32> y, MutArrayRef<f32> zf = {},
+                            Allocator* alloc = nullptr);
+// Convenience overloads applying both `sos.view()` and overall `sos.gain`.
+[[nodiscard]] Error sosfilt(const SosResult& sos, ArrayRef<f64> x, MutArrayRef<f64> y,
+                            Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfilt(const SosResult& sos, ArrayRef<f64> x, ArrayRef<f64> zi,
+                            MutArrayRef<f64> y, MutArrayRef<f64> zf = {},
+                            Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfilt(const SosResultF32& sos, ArrayRef<f32> x, MutArrayRef<f32> y,
+                            Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfilt(const SosResultF32& sos, ArrayRef<f32> x, ArrayRef<f32> zi,
+                            MutArrayRef<f32> y, MutArrayRef<f32> zf = {},
+                            Allocator* alloc = nullptr);
 
 // Zero-phase forward-backward SOS cascade on `x`, writing `x.size()` samples to `y`.
 [[nodiscard]] Error sosfiltfilt(MatRef<f64> sos, ArrayRef<f64> x, MutArrayRef<f64> y,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfiltfilt(MatRef<f32> sos, ArrayRef<f32> x, MutArrayRef<f32> y,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfiltfilt(const SosResult& sos, ArrayRef<f64> x, MutArrayRef<f64> y,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfiltfilt(const SosResultF32& sos, ArrayRef<f32> x, MutArrayRef<f32> y,
                                 Allocator* alloc = nullptr);
 
 // ============================================================================
@@ -178,6 +350,12 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error idct(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error idct(ArrayRef<f64> x, DctType type, MutArrayRef<f64> out,
                          Allocator* alloc = nullptr);
+[[nodiscard]] Error dct(ArrayRef<f32> x, MutArrayRef<f32> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error dct(ArrayRef<f32> x, DctType type, MutArrayRef<f32> out,
+                        Allocator* alloc = nullptr);
+[[nodiscard]] Error idct(ArrayRef<f32> x, MutArrayRef<f32> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error idct(ArrayRef<f32> x, DctType type, MutArrayRef<f32> out,
+                         Allocator* alloc = nullptr);
 
 // Fast Walsh-Hadamard Transform (`out.size()` must be a power of 2; `x` is zero-padded/truncated).
 [[nodiscard]] Error fwht(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc = nullptr);
@@ -189,6 +367,7 @@ void barthannwin(MutArrayRef<f64> out) noexcept;
 
 // Exact length-N analytic signal via FFT (supports arbitrary N).
 [[nodiscard]] Error hilbert(ArrayRef<f64> x, MutArrayRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error hilbert(ArrayRef<f32> x, MutArrayRef<c32> out, Allocator* alloc = nullptr);
 
 // Signal envelopes (upper = mean + amp, lower = mean - amp; `lower` may be empty if unused).
 [[nodiscard]] Error envelope_analytic(ArrayRef<f64> x, MutArrayRef<f64> upper,
@@ -311,10 +490,16 @@ struct PeakResult {
                          StftRange range, MutMatRef<c64> s, Allocator* alloc = nullptr);
 [[nodiscard]] Error stft(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
                          StftRange range, MutMatRef<c64> s, Allocator* alloc = nullptr);
+[[nodiscard]] Error stft(ArrayRef<f32> x, ArrayRef<f32> window, usize noverlap, usize nfft,
+                         StftRange range, MutMatRef<c32> s, Allocator* alloc = nullptr);
+[[nodiscard]] Error stft(ArrayRef<c32> x, ArrayRef<f32> window, usize noverlap, usize nfft,
+                         StftRange range, MutMatRef<c32> s, Allocator* alloc = nullptr);
 
 // Inverse STFT via weighted overlap-add (`x_out` length `(n_frames - 1) * (M - noverlap) + M`).
 [[nodiscard]] Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft,
                           StftRange range, MutArrayRef<f64> x_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error istft(MatRef<c32> s, ArrayRef<f32> window, usize noverlap, usize nfft,
+                          StftRange range, MutArrayRef<f32> x_out, Allocator* alloc = nullptr);
 
 struct ColaResult {
     bool is_cola = false;
@@ -335,6 +520,12 @@ enum class FilterType : u8 {
     Highpass,
     Bandpass,
     Bandstop,
+};
+
+enum class BesselNorm : u8 {
+    Phase = 0,
+    Delay,
+    Mag,
 };
 
 enum class KaiserBandType : u8 {
@@ -400,6 +591,7 @@ struct KaiserOrdResult {
 [[nodiscard]] Result<ZpkResult> cheb1ap(i32 n, f64 rp_db, Allocator* alloc = nullptr);
 [[nodiscard]] Result<ZpkResult> cheb2ap(i32 n, f64 rs_db, Allocator* alloc = nullptr);
 [[nodiscard]] Result<ZpkResult> besselap(i32 n, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ZpkResult> besselap(i32 n, BesselNorm norm, Allocator* alloc = nullptr);
 [[nodiscard]] Result<ZpkResult> ellipap(i32 n, f64 rp_db, f64 rs_db, Allocator* alloc = nullptr);
 
 // Analog lowpass -> LP / HP / BP / BS frequency transformations.
@@ -415,6 +607,8 @@ struct KaiserOrdResult {
 // Bilinear (Tustin) transform (`fp == 0` disables prewarping) & impulse invariance.
 [[nodiscard]] Result<TfResult> bilinear(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, f64 fp = 0.0,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Result<ZpkResult> bilinear_zpk(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 fs,
+                                             f64 fp = 0.0, Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs,
                                         Allocator* alloc = nullptr);
 
@@ -433,6 +627,37 @@ struct KaiserOrdResult {
                                      FilterType ftype, bool analog, Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> besself(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<TfResult> besself(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                                       BesselNorm norm, Allocator* alloc = nullptr);
+
+// Direct polynomial-free ZPK & SOS digital/analog IIR filter designs (supports high orders n <= 128).
+// All `*_sos` functions return overall scalar gain in `SosResult::gain` (consistent with `zp2sos`);
+// pass `SosResult` directly to `sosfilt(sos, ...)` / `SosStream::create(sos, ...)` or call
+// `sos.with_embedded_gain()` to fold `gain` across the section numerators.
+[[nodiscard]] Result<ZpkResult> butter_zpk(i32 n, ArrayRef<f64> wn, FilterType ftype,
+                                           bool analog = false, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> butter_sos(i32 n, ArrayRef<f64> wn, FilterType ftype,
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<ZpkResult> cheby1_zpk(i32 n, f64 rp_db, ArrayRef<f64> wn, FilterType ftype,
+                                           bool analog = false, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> cheby1_sos(i32 n, f64 rp_db, ArrayRef<f64> wn, FilterType ftype,
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<ZpkResult> cheby2_zpk(i32 n, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                                           bool analog = false, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> cheby2_sos(i32 n, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<ZpkResult> ellip_zpk(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn,
+                                          FilterType ftype, bool analog = false,
+                                          Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> ellip_sos(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn,
+                                          FilterType ftype, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ZpkResult> besself_zpk(i32 n, ArrayRef<f64> wn, FilterType ftype,
+                                            bool analog = false,
+                                            BesselNorm norm = BesselNorm::Phase,
+                                            Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> besself_sos(i32 n, ArrayRef<f64> wn, FilterType ftype,
+                                            BesselNorm norm = BesselNorm::Phase,
+                                            Allocator* alloc = nullptr);
 
 // IIR & FIR order estimators.
 [[nodiscard]] Result<OrderResult> buttord(ArrayRef<f64> wp, ArrayRef<f64> ws, f64 rp_db, f64 rs_db,
@@ -462,11 +687,25 @@ struct KaiserOrdResult {
 // Polyphase upsample-by-p, FIR-convolve with `h`, downsample-by-q.
 [[nodiscard]] Error upfirdn(ArrayRef<f64> x, ArrayRef<f64> h, usize p, usize q,
                             MutArrayRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn(ArrayRef<f32> x, ArrayRef<f32> h, usize p, usize q,
+                            MutArrayRef<f32> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn(ArrayRef<c64> x, ArrayRef<f64> h, usize p, usize q,
+                            MutArrayRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn(ArrayRef<c64> x, ArrayRef<c64> h, usize p, usize q,
+                            MutArrayRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn(ArrayRef<c32> x, ArrayRef<f32> h, usize p, usize q,
+                            MutArrayRef<c32> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn(ArrayRef<c32> x, ArrayRef<c32> h, usize p, usize q,
+                            MutArrayRef<c32> out, Allocator* alloc = nullptr);
 
 // Overlap-add FFT FIR filtering (`nfft == 0` selects automatic power-of-2 block size).
 [[nodiscard]] Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out,
                             Allocator* alloc = nullptr);
+[[nodiscard]] Error fftfilt(ArrayRef<f32> b, ArrayRef<f32> x, usize nfft, MutArrayRef<f32> out,
+                            Allocator* alloc = nullptr);
 [[nodiscard]] Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out,
+                            Allocator* alloc = nullptr);
+[[nodiscard]] Error fftfilt(ArrayRef<c32> b, ArrayRef<c32> x, usize nfft, MutArrayRef<c32> out,
                             Allocator* alloc = nullptr);
 
 // ============================================================================
@@ -580,6 +819,24 @@ enum class FirFtype : u8 {
 // Filter Representation Conversions (ZPK / TF / SOS / State-Space)
 // ============================================================================
 
+struct SosResultF32 {
+    Array<f32> sos; // L x 6 column-major
+    usize num_sections = 0;
+    f32 gain = 1.0f;
+
+    SosResultF32() noexcept = default;
+    explicit SosResultF32(Allocator* alloc) noexcept : sos(alloc) {}
+    SosResultF32(Array<f32> sos_in, usize num_sections_in, f32 gain_in = 1.0f) noexcept
+        : sos(keel::move(sos_in)), num_sections(num_sections_in), gain(gain_in) {}
+
+    [[nodiscard]] MatRef<f32> view() const noexcept KEEL_LIFETIMEBOUND {
+        return MatRef<f32>(sos.as_ref(), num_sections, 6);
+    }
+
+    // Distributes `gain` evenly across all section numerators (`|gain|^{1/L}`) and sets `gain = 1`.
+    [[nodiscard]] Result<SosResultF32> with_embedded_gain(Allocator* alloc = nullptr) const;
+};
+
 struct SosResult {
     Array<f64> sos; // L x 6 column-major
     usize num_sections = 0;
@@ -593,6 +850,13 @@ struct SosResult {
     [[nodiscard]] MatRef<f64> view() const noexcept KEEL_LIFETIMEBOUND {
         return MatRef<f64>(sos.as_ref(), num_sections, 6);
     }
+
+    // Distributes `gain` evenly across all section numerators (`|gain|^{1/L}`) and sets `gain = 1`.
+    [[nodiscard]] Result<SosResult> with_embedded_gain(Allocator* alloc = nullptr) const;
+
+    // Converts to single-precision SOS after distributing `gain` evenly across sections in `f64`
+    // so high-order (`n = 32..64`) filters never overflow single-precision section accumulators.
+    [[nodiscard]] Result<SosResultF32> to_f32(Allocator* alloc = nullptr) const;
 };
 
 struct StateSpaceResult {
@@ -666,6 +930,12 @@ struct DeconvResult {
 // Automatic direct/FFT 1-D linear convolution (`out.size() >= a.size() + b.size() - 1`).
 [[nodiscard]] Error conv_1d_auto(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out,
                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_1d_auto(ArrayRef<f32> a, ArrayRef<f32> b, MutArrayRef<f32> out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_1d_auto(ArrayRef<c64> a, ArrayRef<c64> b, MutArrayRef<c64> out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_1d_auto(ArrayRef<c32> a, ArrayRef<c32> b, MutArrayRef<c32> out,
+                                 Allocator* alloc = nullptr);
 
 // Modulo-n circular convolution (`n == 0` uses linear length `x.size() + y.size() - 1`).
 [[nodiscard]] Error cconv(ArrayRef<f64> x, ArrayRef<f64> y, usize n, MutArrayRef<f64> out,
@@ -737,6 +1007,16 @@ struct ResampleResult {
     ResampleResult(Array<f64> y_in, Array<f64> b_in) noexcept : y(keel::move(y_in)), b(keel::move(b_in)) {}
 };
 
+struct ResampleResultF32 {
+    Array<f32> y;
+    Array<f32> b;
+
+    ResampleResultF32() noexcept = default;
+    explicit ResampleResultF32(Allocator* alloc) noexcept : y(alloc), b(alloc) {}
+    ResampleResultF32(Array<f32> y_in, Array<f32> b_in) noexcept
+        : y(keel::move(y_in)), b(keel::move(b_in)) {}
+};
+
 // Anti-aliased integer decimation (order-8 Chebyshev I, Rp=0.05 dB, zero-phase filtfilt).
 [[nodiscard]] Result<Array<f64>> decimate(ArrayRef<f64> x, usize factor,
                                           Allocator* alloc = nullptr);
@@ -747,6 +1027,15 @@ struct ResampleResult {
 [[nodiscard]] Result<ResampleResult> resample_with_filter(ArrayRef<f64> x, usize p, usize q,
                                                           i32 n_order = 10, f64 beta = 5.0,
                                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f32>> resample(ArrayRef<f32> x, usize p, usize q, i32 n_order = 10,
+                                          f64 beta = 5.0, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ResampleResultF32> resample_with_filter(ArrayRef<f32> x, usize p, usize q,
+                                                             i32 n_order = 10, f64 beta = 5.0,
+                                                             Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<c64>> resample(ArrayRef<c64> x, usize p, usize q, i32 n_order = 10,
+                                          f64 beta = 5.0, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<c32>> resample(ArrayRef<c32> x, usize p, usize q, i32 n_order = 10,
+                                          f64 beta = 5.0, Allocator* alloc = nullptr);
 
 // ============================================================================
 // Parametric Signal Modeling & Subspace Pseudospectra
@@ -1085,3 +1374,5 @@ struct SigRoi {
                                                  Allocator* alloc = nullptr);
 
 } // namespace stem::signal
+
+#include "stem/signal_stream.h"

@@ -1,12 +1,23 @@
 cmake_minimum_required(VERSION 3.21)
 project(stem_signal VERSION 1.0.0 LANGUAGES CXX)
 
+option(STEM_SIGNAL_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in stem_signal" ON)
 option(STEM_SIGNAL_NO_EXCEPTIONS_RTTI "Compile stem_signal without C++ exceptions and RTTI" OFF)
 option(STEM_SIGNAL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in stem_signal" ${PROJECT_IS_TOP_LEVEL})
 option(STEM_SIGNAL_BUILD_TESTS "Build stem_signal unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
 
 if(STEM_SIGNAL_BUILD_TESTS)
     enable_testing()
+endif()
+
+if(STEM_SIGNAL_WITH_HIGHWAY AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_HIGHWAY)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/highway-src/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/highway-src" CACHE PATH "Local Highway checkout")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src" CACHE PATH "Local Highway checkout")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../numkit/bundle/build/_deps/highway-src/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${CMAKE_CURRENT_SOURCE_DIR}/../../numkit/bundle/build/_deps/highway-src" CACHE PATH "Local Highway checkout")
+    endif()
 endif()
 
 if(NOT TARGET keel::keel)
@@ -25,7 +36,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        4d7151744f7963edfaf5bb50a701efac344f769e
+        GIT_TAG        c9930aa5887865c84c64091fdee76207a967f14b
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -50,7 +61,7 @@ if(NOT TARGET keel::fft)
     FetchContent_Declare(
         keel_fft
         GIT_REPOSITORY https://github.com/keelcpp/fft.git
-        GIT_TAG        7aca1a7fea7475ba3602c62f9b819794be8586c2
+        GIT_TAG        b0717f8e72b955f9b1a5005278e88e96e6145743
     )
     FetchContent_MakeAvailable(keel_fft)
 endif()
@@ -78,10 +89,48 @@ if(NOT TARGET stem::poly)
     FetchContent_MakeAvailable(stem_poly)
 endif()
 
-add_library(stem_signal STATIC
+if(STEM_SIGNAL_WITH_HIGHWAY)
+    if(NOT TARGET hwy)
+        find_package(hwy QUIET CONFIG)
+        if(TARGET hwy::hwy AND NOT TARGET hwy)
+            add_library(hwy ALIAS hwy::hwy)
+        endif()
+    endif()
+    if(NOT TARGET hwy)
+        include(FetchContent)
+        if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_HIGHWAY)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/highway-src/CMakeLists.txt")
+                set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${CMAKE_CURRENT_SOURCE_DIR}/build/_deps/highway-src" CACHE PATH "Local Highway checkout")
+            elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src/CMakeLists.txt")
+                set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src" CACHE PATH "Local Highway checkout")
+            elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../numkit/bundle/build/_deps/highway-src/CMakeLists.txt")
+                set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${CMAKE_CURRENT_SOURCE_DIR}/../../numkit/bundle/build/_deps/highway-src" CACHE PATH "Local Highway checkout")
+            endif()
+        endif()
+        set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
+        set(_stem_signal_saved_warn_deprecated "${CMAKE_WARN_DEPRECATED}")
+        set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            highway
+            GIT_REPOSITORY https://github.com/google/highway.git
+            GIT_TAG        1.2.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(highway)
+        if(DEFINED _stem_signal_saved_warn_deprecated AND NOT "${_stem_signal_saved_warn_deprecated}" STREQUAL "")
+            set(CMAKE_WARN_DEPRECATED "${_stem_signal_saved_warn_deprecated}" CACHE BOOL "" FORCE)
+        endif()
+    endif()
+endif()
+
+set(STEM_SIGNAL_SOURCES
     src/windows.cpp
     src/conv.cpp
     src/filter.cpp
+    src/biquad_eq.cpp
     src/transforms.cpp
     src/dct.cpp
     src/fwht.cpp
@@ -97,13 +146,36 @@ add_library(stem_signal STATIC
     src/spectral_metrics.cpp
     src/waveforms.cpp
     src/pulse_roi.cpp
+    src/streaming.cpp
 )
+
+if(STEM_SIGNAL_WITH_HIGHWAY)
+    list(APPEND STEM_SIGNAL_SOURCES
+        src/fir_highway.cpp
+        src/sos_highway.cpp
+        src/osc_waveshape_highway.cpp
+    )
+else()
+    list(APPEND STEM_SIGNAL_SOURCES
+        src/signal_portable.cpp
+    )
+endif()
+
+add_library(stem_signal STATIC ${STEM_SIGNAL_SOURCES})
 add_library(stem::signal ALIAS stem_signal)
 
 target_link_libraries(stem_signal
     PUBLIC  keel::keel
     PRIVATE keel::fft stem::poly
 )
+if(STEM_SIGNAL_WITH_HIGHWAY)
+    target_link_libraries(stem_signal PRIVATE hwy)
+    target_compile_definitions(stem_signal PRIVATE STEM_SIGNAL_WITH_HIGHWAY=1)
+    get_target_property(_stem_signal_hwy_inc hwy INTERFACE_INCLUDE_DIRECTORIES)
+    if(_stem_signal_hwy_inc)
+        target_include_directories(stem_signal SYSTEM PRIVATE ${_stem_signal_hwy_inc})
+    endif()
+endif()
 
 target_compile_features(stem_signal PUBLIC cxx_std_20)
 set_target_properties(stem_signal PROPERTIES
@@ -113,12 +185,16 @@ set_target_properties(stem_signal PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_include_directories(stem_signal PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+target_include_directories(stem_signal
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
 if(MSVC)
+    target_compile_options(stem_signal PRIVATE /bigobj)
     if(STEM_SIGNAL_NO_EXCEPTIONS_RTTI)
         string(REGEX REPLACE "/EH[a-z]+" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
         string(REGEX REPLACE "/GR" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
@@ -138,7 +214,7 @@ keel_enforce_guidelines(stem_signal
     BAN_RAW_FLOATS ALL
     BAN_ARITHMETIC_STATIC_CAST ALL
     ALLOW_STDEXCEPT OFF
-    ALLOWED_ANGLE_PREFIXES "keel/" "stem/"
+    ALLOWED_ANGLE_PREFIXES "keel/" "stem/" "hwy/"
     HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
     SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
     STANDALONE_HEADERS ${STEM_SIGNAL_BUILD_TESTS}

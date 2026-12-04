@@ -736,10 +736,12 @@ Result<TfResult> stmcb(ArrayRef<f64> y, ArrayRef<f64> x_opt, i32 nb, i32 na, i32
 
     const i32 p_tot = nb + 1 + na;
     const usize up = as<usize>(p_tot);
-    Array<f64> e_buf(as<usize>(n), 0.0, scratch.allocator());
-    Array<f64> g_buf(as<usize>(n), 0.0, scratch.allocator());
-    Array<f64> mtm(up * up, 0.0, scratch.allocator());
-    Array<f64> mtg(up, 0.0, scratch.allocator());
+    Allocator* s_alloc = scratch.allocator();
+    const usize un = as<usize>(n);
+    Array<f64> e_buf(un, 0.0, s_alloc);
+    Array<f64> g_buf(un, 0.0, s_alloc);
+    Array<f64> mtm(up * up, 0.0, s_alloc);
+    Array<f64> mtg(up, 0.0, s_alloc);
 
     for (i32 it = 0; it < niter; ++it) {
         for (i32 t = 0; t < n; ++t) {

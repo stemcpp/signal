@@ -304,6 +304,76 @@ Result<SosResult> zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gai
     return out;
 }
 
+Result<SosResult> SosResult::with_embedded_gain(Allocator* alloc) const {
+    if (!sos.empty() && sos.size() != num_sections * 6) {
+        return ErrorCode::InvalidArgument;
+    }
+    SosResult out{Array<f64>::from(sos.as_ref(), alloc), num_sections, gain};
+    if (num_sections == 0 || gain == 1.0) {
+        return out;
+    }
+    f64* p = out.sos.data();
+    if (gain == 0.0) {
+        p[0 * num_sections + 0] = 0.0;
+        p[1 * num_sections + 0] = 0.0;
+        p[2 * num_sections + 0] = 0.0;
+        out.gain = 1.0;
+        return out;
+    }
+    const f64 g_abs = keel::pow(keel::abs(gain), 1.0 / as<f64>(num_sections));
+    const f64 sign = (gain < 0.0) ? -1.0 : 1.0;
+    for (usize r = 0; r < num_sections; ++r) {
+        const f64 sc = (r == 0) ? (sign * g_abs) : g_abs;
+        p[0 * num_sections + r] *= sc;
+        p[1 * num_sections + r] *= sc;
+        p[2 * num_sections + r] *= sc;
+    }
+    out.gain = 1.0;
+    return out;
+}
+
+Result<SosResultF32> SosResult::to_f32(Allocator* alloc) const {
+    if (!sos.empty() && sos.size() != num_sections * 6) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const SosResult emb, with_embedded_gain(scratch.allocator()));
+    Array<f32> sos32(emb.sos.size(), 0.0f, alloc);
+    for (usize i = 0; i < emb.sos.size(); ++i) {
+        sos32[i] = as<f32>(emb.sos[i]);
+    }
+    return SosResultF32{keel::move(sos32), emb.num_sections, as<f32>(emb.gain)};
+}
+
+Result<SosResultF32> SosResultF32::with_embedded_gain(Allocator* alloc) const {
+    if (!sos.empty() && sos.size() != num_sections * 6) {
+        return ErrorCode::InvalidArgument;
+    }
+    SosResultF32 out{Array<f32>::from(sos.as_ref(), alloc), num_sections, gain};
+    if (num_sections == 0 || gain == 1.0f) {
+        return out;
+    }
+    f32* p = out.sos.data();
+    if (gain == 0.0f) {
+        p[0 * num_sections + 0] = 0.0f;
+        p[1 * num_sections + 0] = 0.0f;
+        p[2 * num_sections + 0] = 0.0f;
+        out.gain = 1.0f;
+        return out;
+    }
+    const f64 g64 = as<f64>(gain);
+    const f64 g_abs = keel::pow(keel::abs(g64), 1.0 / as<f64>(num_sections));
+    const f64 sign = (g64 < 0.0) ? -1.0 : 1.0;
+    for (usize r = 0; r < num_sections; ++r) {
+        const f64 sc = (r == 0) ? (sign * g_abs) : g_abs;
+        p[0 * num_sections + r] = as<f32>(as<f64>(p[0 * num_sections + r]) * sc);
+        p[1 * num_sections + r] = as<f32>(as<f64>(p[1 * num_sections + r]) * sc);
+        p[2 * num_sections + r] = as<f32>(as<f64>(p[2 * num_sections + r]) * sc);
+    }
+    out.gain = 1.0f;
+    return out;
+}
+
 Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
     if (a.empty() || a[0] == c64(0.0, 0.0) || b.empty()) {
         return ErrorCode::InvalidArgument;

@@ -224,6 +224,269 @@ inline f64 prewarp_digital(f64 wn_norm) noexcept {
     return 2.0 * keel::tan(0.5 * kPi * wn_norm);
 }
 
+// Computes unit-delay analog Bessel poles (exact roots of theta_n(s) = 0) for 1 <= n <= 128
+// without evaluating theta_n(s) (zero overflow & zero LHP recurrence cancellation).
+// From Krall-Frink ODE s*theta_n''(s) - 2*(s + n)*theta_n'(s) + 2*n*theta_n(s) = 0,
+// the root set {s_1..s_n} is uniquely determined by the Stieltjes algebraic system:
+//   F_i(s) = sum_{j != i} 1 / (s_i - s_j) - 1 - n / s_i = 0   (i = 1..n).
+Array<c64> compute_bessel_delay_poles(i32 n, Allocator* scratch_alloc) {
+    const usize un = as<usize>(n);
+    Array<c64> s(un, c64(0.0, 0.0), scratch_alloc);
+    if (n == 1) {
+        s[0] = c64(-1.0, 0.0);
+        return s;
+    }
+
+    // Conjugate-paired LHP Olver arc initialization.
+    const f64 fn = as<f64>(n);
+    const f64 semi_re = 0.6627434193491816 * (fn + 0.5);
+    const f64 semi_im = keel::max(0.8660254037844386, fn * 0.88);
+    for (i32 k = 0; k < n; ++k) {
+        const f64 phi = kPi * (2.0 * as<f64>(k) + 1.0) / (2.0 * fn);
+        s[as<usize>(k)] =
+            c64(-semi_re * keel::pow(keel::sin(phi), 0.75), semi_im * keel::cos(phi));
+    }
+    const usize half = un / 2;
+    if ((un & usize{1}) != 0) {
+        s[half] = c64(-semi_re, 0.0);
+    }
+    for (usize i = 0; i < half; ++i) {
+        s[un - 1 - i] = keel::conj(s[i]);
+    }
+
+    Array<c64> jac(un * un, c64(0.0, 0.0), scratch_alloc);
+    Array<c64> rhs(un, c64(0.0, 0.0), scratch_alloc);
+    Array<c64> step(un, c64(0.0, 0.0), scratch_alloc);
+    const f64 tol = 1e-14 * fn;
+
+    for (i32 iter = 0; iter < 32; ++iter) {
+        f64 max_res = 0.0;
+        for (usize i = 0; i < un; ++i) {
+            c64 sum1(0.0, 0.0);
+            c64 sum2(0.0, 0.0);
+            for (usize j = 0; j < un; ++j) {
+                if (j == i) continue;
+                const c64 inv = c64(1.0, 0.0) / (s[i] - s[j]);
+                const c64 inv2 = inv * inv;
+                sum1 += inv;
+                sum2 += inv2;
+                jac[i * un + j] = inv2;
+            }
+            const c64 inv_si = c64(1.0, 0.0) / s[i];
+            const c64 fi = sum1 - c64(1.0, 0.0) - fn * inv_si;
+            rhs[i] = fi;
+            jac[i * un + i] = -sum2 + fn * (inv_si * inv_si);
+            max_res = keel::max(max_res, keel::abs(fi));
+        }
+        if (max_res <= tol) {
+            break;
+        }
+
+        // Gaussian elimination with partial pivoting (row-major un x un).
+        for (usize col = 0; col < un; ++col) {
+            usize piv = col;
+            f64 best = keel::abs(jac[col * un + col]);
+            for (usize r = col + 1; r < un; ++r) {
+                const f64 m = keel::abs(jac[r * un + col]);
+                if (m > best) {
+                    best = m;
+                    piv = r;
+                }
+            }
+            if (piv != col) {
+                for (usize c = col; c < un; ++c) {
+                    keel::swap(jac[col * un + c], jac[piv * un + c]);
+                }
+                keel::swap(rhs[col], rhs[piv]);
+            }
+            const c64 diag = jac[col * un + col];
+            if (keel::abs(diag) <= 1e-300) {
+                continue;
+            }
+            const c64 inv_diag = c64(1.0, 0.0) / diag;
+            for (usize r = col + 1; r < un; ++r) {
+                const c64 factor = jac[r * un + col] * inv_diag;
+                for (usize c = col + 1; c < un; ++c) {
+                    jac[r * un + c] -= factor * jac[col * un + c];
+                }
+                rhs[r] -= factor * rhs[col];
+            }
+        }
+
+        f64 max_step = 0.0;
+        for (usize ri = un; ri > 0; --ri) {
+            const usize r = ri - 1;
+            c64 acc = rhs[r];
+            for (usize c = r + 1; c < un; ++c) {
+                acc -= jac[r * un + c] * step[c];
+            }
+            const c64 diag = jac[r * un + r];
+            step[r] = (keel::abs(diag) > 1e-300) ? (acc / diag) : c64(0.0, 0.0);
+            max_step = keel::max(max_step, keel::abs(step[r]));
+        }
+
+        f64 alpha = 1.0;
+        while (alpha > 1e-4) {
+            bool lhp_ok = true;
+            for (usize i = 0; i < un; ++i) {
+                if ((s[i] - alpha * step[i]).real() >= -1e-6) {
+                    lhp_ok = false;
+                    break;
+                }
+            }
+            if (lhp_ok) break;
+            alpha *= 0.5;
+        }
+
+        for (usize i = 0; i < un; ++i) {
+            s[i] -= alpha * step[i];
+        }
+        // Lock exact complex-conjugate pairing at every Newton step.
+        for (usize i = 0; i < half; ++i) {
+            const usize j = un - 1 - i;
+            const f64 re = 0.5 * (s[i].real() + s[j].real());
+            const f64 im = 0.5 * (keel::abs(s[i].imag()) + keel::abs(s[j].imag()));
+            s[i] = c64(re, im);
+            s[j] = c64(re, -im);
+        }
+        if ((un & usize{1}) != 0) {
+            s[half] = c64(s[half].real(), 0.0);
+        }
+        if (alpha * max_step <= 1e-15 * fn) {
+            break;
+        }
+    }
+    return s;
+}
+
+// Solves for omega_3dB > 0 where |H_phase(j * w)|^2 = 1/2 (given Phase-normalized poles).
+f64 bessel_phase_3db_freq(ArrayRef<c64> phase_poles) noexcept {
+    const f64 target = keel::log(2.0);
+    auto eval_f = [&](f64 w) noexcept -> f64 {
+        f64 sum_log = 0.0;
+        for (usize i = 0; i < phase_poles.size(); ++i) {
+            const f64 re = -phase_poles[i].real();
+            const f64 im = w - phase_poles[i].imag();
+            sum_log += keel::log(re * re + im * im);
+        }
+        return sum_log - target;
+    };
+
+    f64 lo = 0.0;
+    f64 hi = 2.0;
+    while (eval_f(hi) < 0.0 && hi < 1e6) {
+        hi *= 2.0;
+    }
+    f64 w = 0.5 * (lo + hi);
+    for (i32 it = 0; it < 64; ++it) {
+        const f64 f = eval_f(w);
+        if (keel::abs(f) <= 1e-15) break;
+        if (f < 0.0) {
+            lo = w;
+        } else {
+            hi = w;
+        }
+        // Derivative d/dw sum log(re^2 + (w - im)^2) = sum 2*(w - im) / (re^2 + (w - im)^2)
+        f64 df = 0.0;
+        for (usize i = 0; i < phase_poles.size(); ++i) {
+            const f64 re = -phase_poles[i].real();
+            const f64 im = w - phase_poles[i].imag();
+            df += (2.0 * im) / (re * re + im * im);
+        }
+        const f64 nw = (df > 1e-14) ? (w - f / df) : (0.5 * (lo + hi));
+        w = (nw > lo && nw < hi) ? nw : (0.5 * (lo + hi));
+        if ((hi - lo) <= 1e-15 * (1.0 + w)) break;
+    }
+    return w;
+}
+
+// Overflow-safe real part of k * prod(-num_i) / prod(-den_j) (or general complex linear factors).
+f64 safe_scaled_ratio_gain(f64 k, ArrayRef<c64> num_factors, ArrayRef<c64> den_factors) noexcept {
+    if (k == 0.0) return 0.0;
+    f64 log_mag = keel::log(keel::abs(k));
+    c64 unit_phase((k < 0.0) ? -1.0 : 1.0, 0.0);
+    for (usize i = 0; i < num_factors.size(); ++i) {
+        const f64 m = keel::abs(num_factors[i]);
+        if (m == 0.0) return 0.0;
+        log_mag += keel::log(m);
+        unit_phase *= (num_factors[i] / m);
+    }
+    for (usize j = 0; j < den_factors.size(); ++j) {
+        const f64 m = keel::abs(den_factors[j]);
+        if (m == 0.0) return Limits<f64>::quiet_nan();
+        log_mag -= keel::log(m);
+        unit_phase /= (den_factors[j] / m);
+    }
+    return keel::exp(log_mag) * unit_phase.real();
+}
+
+f64 safe_neg_roots_gain(f64 k, ArrayRef<c64> num_roots, ArrayRef<c64> den_roots) noexcept {
+    if (k == 0.0) return 0.0;
+    f64 log_mag = keel::log(keel::abs(k));
+    c64 unit_phase((k < 0.0) ? -1.0 : 1.0, 0.0);
+    for (usize i = 0; i < num_roots.size(); ++i) {
+        const c64 nr = -num_roots[i];
+        const f64 m = keel::abs(nr);
+        if (m == 0.0) return 0.0;
+        log_mag += keel::log(m);
+        unit_phase *= (nr / m);
+    }
+    for (usize j = 0; j < den_roots.size(); ++j) {
+        const c64 dr = -den_roots[j];
+        const f64 m = keel::abs(dr);
+        if (m == 0.0) return Limits<f64>::quiet_nan();
+        log_mag -= keel::log(m);
+        unit_phase /= (dr / m);
+    }
+    return keel::exp(log_mag) * unit_phase.real();
+}
+
+Result<ZpkResult> transform_proto_zpk(const ZpkResult& proto, ArrayRef<f64> wn, FilterType ftype,
+                                      bool analog, Allocator* alloc) {
+    const bool is_band = (ftype == FilterType::Bandpass || ftype == FilterType::Bandstop);
+    if (is_band ? (wn.size() != 2) : (wn.size() != 1)) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < wn.size(); ++i) {
+        if (!keel::is_finite(wn[i]) || !(wn[i] > 0.0) || (!analog && !(wn[i] < 1.0))) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    if (is_band && !(wn[0] < wn[1])) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    f64 wo_analog[2] = {0.0, 0.0};
+    for (usize i = 0; i < wn.size(); ++i) {
+        wo_analog[i] = analog ? wn[i] : prewarp_digital(wn[i]);
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* xalloc = analog ? alloc : scratch.allocator();
+    Result<ZpkResult> xform_res = ErrorCode::InvalidArgument;
+    if (ftype == FilterType::Lowpass) {
+        xform_res = lp2lp(proto.z.as_ref(), proto.p.as_ref(), proto.k, wo_analog[0], xalloc);
+    } else if (ftype == FilterType::Highpass) {
+        xform_res = lp2hp(proto.z.as_ref(), proto.p.as_ref(), proto.k, wo_analog[0], xalloc);
+    } else {
+        const f64 wo = keel::sqrt(wo_analog[0] * wo_analog[1]);
+        const f64 bw = wo_analog[1] - wo_analog[0];
+        if (ftype == FilterType::Bandpass) {
+            xform_res = lp2bp(proto.z.as_ref(), proto.p.as_ref(), proto.k, wo, bw, xalloc);
+        } else {
+            xform_res = lp2bs(proto.z.as_ref(), proto.p.as_ref(), proto.k, wo, bw, xalloc);
+        }
+    }
+    if (!xform_res.is_ok()) {
+        return xform_res.error();
+    }
+    if (analog) {
+        return xform_res;
+    }
+    const ZpkResult& xform = xform_res.value();
+    return bilinear_zpk(xform.z.as_ref(), xform.p.as_ref(), xform.k, 1.0, 0.0, alloc);
+}
+
 Result<TfResult> finish_iir_design(const ZpkResult& proto, ArrayRef<f64> wn, FilterType ftype,
                                    bool analog, Allocator* alloc) {
     const bool is_band = (ftype == FilterType::Bandpass || ftype == FilterType::Bandstop);
@@ -495,93 +758,63 @@ Result<ZpkResult> cheb2ap(i32 n, f64 rs_db, Allocator* alloc) {
 }
 
 Result<ZpkResult> besselap(i32 n, Allocator* alloc) {
-    static const c64 kB1[1] = {c64(-1.0, 0.0)};
-    static const c64 kB2[2] = {c64(-0.866025403784438, 0.5), c64(-0.866025403784438, -0.5)};
-    static const c64 kB3[3] = {
-        c64(-0.745640385848077, 0.711366624972835),
-        c64(-0.745640385848077, -0.711366624972835),
-        c64(-0.941600026533207, 0.0),
-    };
-    static const c64 kB4[4] = {
-        c64(-0.657211171671882, 0.830161435843259),
-        c64(-0.657211171671882, -0.830161435843259),
-        c64(-0.904758796788245, 0.270918733003839),
-        c64(-0.904758796788245, -0.270918733003839),
-    };
-    static const c64 kB5[5] = {
-        c64(-0.590575944611919, 0.907206756409664),
-        c64(-0.590575944611919, -0.907206756409664),
-        c64(-0.851553619368782, 0.442717463809432),
-        c64(-0.851553619368782, -0.442717463809432),
-        c64(-0.926174717377150, 0.0),
-    };
-    static const c64 kB6[6] = {
-        c64(-0.538552681578156, 0.961864022747488),
-        c64(-0.538552681578156, -0.961864022747488),
-        c64(-0.799654185832948, 0.562171734879845),
-        c64(-0.799654185832948, -0.562171734879845),
-        c64(-0.909390683404036, 0.185696439038819),
-        c64(-0.909390683404036, -0.185696439038819),
-    };
-    static const c64 kB7[7] = {
-        c64(-0.496691725667232, 1.002508508454420),
-        c64(-0.496691725667232, -1.002508508454420),
-        c64(-0.752735543409167, 0.650469630987972),
-        c64(-0.752735543409167, -0.650469630987972),
-        c64(-0.880253434201683, 0.321665276230762),
-        c64(-0.880253434201683, -0.321665276230762),
-        c64(-0.919487155649029, 0.0),
-    };
-    static const c64 kB8[8] = {
-        c64(-0.462174041253212, 1.034388681126410),
-        c64(-0.462174041253212, -1.034388681126410),
-        c64(-0.711138180848463, 0.718651731365058),
-        c64(-0.711138180848463, -0.718651731365058),
-        c64(-0.847396946514931, 0.425901753827867),
-        c64(-0.847396946514931, -0.425901753827867),
-        c64(-0.909286970144471, 0.141238678192833),
-        c64(-0.909286970144471, -0.141238678192833),
-    };
-    static const ArrayRef<c64> kTables[9] = {
-        {},
-        ArrayRef<c64>(kB1, 1),
-        ArrayRef<c64>(kB2, 2),
-        ArrayRef<c64>(kB3, 3),
-        ArrayRef<c64>(kB4, 4),
-        ArrayRef<c64>(kB5, 5),
-        ArrayRef<c64>(kB6, 6),
-        ArrayRef<c64>(kB7, 7),
-        ArrayRef<c64>(kB8, 8),
-    };
-    if (n < 0 || n > 25) {
+    return besselap(n, BesselNorm::Phase, alloc);
+}
+
+Result<ZpkResult> besselap(i32 n, BesselNorm norm, Allocator* alloc) {
+    if (n < 0 || n > 128) {
         return ErrorCode::InvalidArgument;
     }
+    switch (norm) {
+    case BesselNorm::Phase:
+    case BesselNorm::Delay:
+    case BesselNorm::Mag:
+        break;
+    default:
+        return ErrorCode::InvalidArgument;
+    }
+
     ZpkResult out{Array<c64>(alloc), Array<c64>(alloc), 1.0};
-    if (n <= 8) {
-        out.p = Array<c64>::from(kTables[n], alloc);
+    if (n == 0) {
         return out;
     }
+
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> bm2(1, 1.0, scratch.allocator());
-    Array<f64> bm1(2, 1.0, scratch.allocator());
-    for (i32 k = 2; k <= n; ++k) {
-        Array<f64> bk(as<usize>(k + 1), 0.0, scratch.allocator());
-        const f64 c = as<f64>(2 * k - 1);
-        for (usize i = 0; i < bm1.size(); ++i) bk[i] += c * bm1[i];
-        for (usize i = 0; i < bm2.size(); ++i) bk[i + 2] += bm2[i];
-        bm2 = keel::move(bm1);
-        bm1 = keel::move(bk);
+    Array<c64> poles = compute_bessel_delay_poles(n, scratch.allocator());
+
+    // Log of (2n - 1)!! = sum_{k=1..n} ln(2k - 1)
+    f64 log_b0 = 0.0;
+    for (i32 k = 1; k <= n; ++k) {
+        log_b0 += keel::log(as<f64>(2 * k - 1));
     }
-    Array<f64> desc(as<usize>(n + 1), 0.0, scratch.allocator());
-    for (usize i = 0; i <= as<usize>(n); ++i) {
-        desc[i] = bm1[as<usize>(n) - i];
+
+    if (norm == BesselNorm::Delay) {
+        out.p = order_roots_canonical(poles.as_ref(), false, true, false, alloc,
+                                      scratch.allocator());
+        out.k = keel::exp(log_b0);
+        return out;
     }
-    KEEL_TRY_ASSIGN(Array<c64> poles, stem::poly::roots(desc.as_ref(), scratch.allocator()));
-    const f64 scale = keel::pow(bm1[0], -1.0 / as<f64>(n));
+
+    const f64 phase_scale = keel::exp(-log_b0 / as<f64>(n));
     for (usize i = 0; i < poles.size(); ++i) {
-        poles[i] *= scale;
+        poles[i] *= phase_scale;
+    }
+
+    if (norm == BesselNorm::Phase) {
+        out.p = order_roots_canonical(poles.as_ref(), false, true, false, alloc,
+                                      scratch.allocator());
+        out.k = 1.0;
+        return out;
+    }
+
+    // BesselNorm::Mag: normalize poles so |H(j * 1)| = 1 / sqrt(2) (-3 dB at omega = 1).
+    const f64 w_3db = bessel_phase_3db_freq(poles.as_ref());
+    const f64 inv_w = 1.0 / w_3db;
+    for (usize i = 0; i < poles.size(); ++i) {
+        poles[i] *= inv_w;
     }
     out.p = order_roots_canonical(poles.as_ref(), false, true, false, alloc, scratch.allocator());
+    out.k = keel::exp(-as<f64>(n) * keel::log(w_3db));
     return out;
 }
 
@@ -635,11 +868,7 @@ Result<ZpkResult> ellipap(i32 n, f64 rp_db, f64 rs_db, Allocator* alloc) {
     out.z = order_roots_canonical(zeros.as_ref(), false, true, true, alloc, scratch.allocator());
     out.p = order_roots_canonical(poles.as_ref(), true, true, true, alloc, scratch.allocator());
 
-    c64 num(1.0, 0.0);
-    c64 den(1.0, 0.0);
-    for (usize i = 0; i < out.p.size(); ++i) num *= -out.p[i];
-    for (usize i = 0; i < out.z.size(); ++i) den *= -out.z[i];
-    f64 gain = (keel::abs(den) > 0.0) ? (num / den).real() : num.real();
+    f64 gain = safe_neg_roots_gain(1.0, out.p.as_ref(), out.z.as_ref());
     if ((n % 2) == 0) {
         gain /= keel::sqrt(1.0 + eps2);
     }
@@ -672,20 +901,16 @@ Result<ZpkResult> lp2hp(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 wo, Allocat
     ZpkResult out{Array<c64>(alloc), Array<c64>(p.size(), c64(0.0, 0.0), alloc), 1.0};
     out.z.reserve(keel::max(z.size(), p.size()));
 
-    c64 pz(1.0, 0.0);
-    c64 pp(1.0, 0.0);
     for (usize i = 0; i < z.size(); ++i) {
-        pz *= -z[i];
         out.z.push_back(c64(wo, 0.0) / z[i]);
     }
     for (usize i = 0; i < p.size(); ++i) {
-        pp *= -p[i];
         out.p[i] = c64(wo, 0.0) / p[i];
     }
     for (i32 i = 0; i < n - m; ++i) {
         out.z.push_back(c64(0.0, 0.0));
     }
-    out.k = k * (pz / pp).real();
+    out.k = safe_neg_roots_gain(k, z, p);
     return out;
 }
 
@@ -730,21 +955,17 @@ Result<ZpkResult> lp2bs(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 wo, f64 bw,
         dst.push_back((-b + disc) / (2.0 * a));
         dst.push_back((-b - disc) / (2.0 * a));
     };
-    c64 pz(1.0, 0.0);
-    c64 pp(1.0, 0.0);
     for (usize i = 0; i < z.size(); ++i) {
-        pz *= -z[i];
         push_pair(z[i], out.z);
     }
     for (usize i = 0; i < p.size(); ++i) {
-        pp *= -p[i];
         push_pair(p[i], out.p);
     }
     for (i32 i = 0; i < n - m; ++i) {
         out.z.push_back(c64(0.0, wo));
         out.z.push_back(c64(0.0, -wo));
     }
-    out.k = k * (pz / pp).real();
+    out.k = safe_neg_roots_gain(k, z, p);
     return out;
 }
 
@@ -814,6 +1035,56 @@ Result<TfResult> bilinear(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, f64 fp, Allo
     if (keel::abs(a0) > 1e-300) {
         for (usize i = 0; i < out.b.size(); ++i) out.b[i] /= a0;
         for (usize i = 0; i < out.a.size(); ++i) out.a[i] /= a0;
+    }
+    return out;
+}
+
+Result<ZpkResult> bilinear_zpk(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 fs, f64 fp,
+                               Allocator* alloc) {
+    if (!keel::is_finite(fs) || !(fs > 0.0) || !keel::is_finite(fp) || fp < 0.0 ||
+        fp >= 0.5 * fs || !keel::is_finite(k) || z.size() > p.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    f64 fs_eff = fs;
+    if (fp > 0.0) {
+        const f64 wp = kTau * fp;
+        fs_eff = wp / (2.0 * keel::tan(wp / (2.0 * fs)));
+    }
+    const f64 fs2 = 2.0 * fs_eff;
+    const c64 cfs2(fs2, 0.0);
+
+    const usize nz = z.size();
+    const usize np = p.size();
+    ZpkResult out{
+        Array<c64>(np, c64(-1.0, 0.0), alloc),
+        Array<c64>(np, c64(0.0, 0.0), alloc),
+        0.0,
+    };
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> num_terms(nz, c64(0.0, 0.0), scratch.allocator());
+    Array<c64> den_terms(np, c64(0.0, 0.0), scratch.allocator());
+
+    for (usize i = 0; i < nz; ++i) {
+        const c64 den = cfs2 - z[i];
+        if (!(keel::abs(den) > 0.0)) {
+            return ErrorCode::InvalidArgument;
+        }
+        out.z[i] = (cfs2 + z[i]) / den;
+        num_terms[i] = den;
+    }
+    for (usize j = 0; j < np; ++j) {
+        const c64 den = cfs2 - p[j];
+        if (!(keel::abs(den) > 0.0)) {
+            return ErrorCode::InvalidArgument;
+        }
+        out.p[j] = (cfs2 + p[j]) / den;
+        den_terms[j] = den;
+    }
+
+    out.k = safe_scaled_ratio_gain(k, num_terms.as_ref(), den_terms.as_ref());
+    if (!keel::is_finite(out.k)) {
+        return ErrorCode::InvalidArgument;
     }
     return out;
 }
@@ -1024,10 +1295,93 @@ Result<TfResult> ellip(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn, FilterType
 }
 
 Result<TfResult> besself(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog, Allocator* alloc) {
+    return besself(n, wn, ftype, analog, BesselNorm::Phase, alloc);
+}
+
+Result<TfResult> besself(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog, BesselNorm norm,
+                         Allocator* alloc) {
     if (n <= 0) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
-    KEEL_TRY_ASSIGN(const ZpkResult proto, besselap(n, scratch.allocator()));
+    KEEL_TRY_ASSIGN(const ZpkResult proto, besselap(n, norm, scratch.allocator()));
     return finish_iir_design(proto, wn, ftype, analog, alloc);
+}
+
+Result<ZpkResult> butter_zpk(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                             Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, buttap(n, scratch.allocator()));
+    return transform_proto_zpk(proto, wn, ftype, analog, alloc);
+}
+
+Result<SosResult> butter_sos(i32 n, ArrayRef<f64> wn, FilterType ftype, Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult zpk, butter_zpk(n, wn, ftype, false, scratch.allocator()));
+    return zp2sos(zpk.z.as_ref(), zpk.p.as_ref(), zpk.k, false, alloc);
+}
+
+Result<ZpkResult> cheby1_zpk(i32 n, f64 rp_db, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                             Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, cheb1ap(n, rp_db, scratch.allocator()));
+    return transform_proto_zpk(proto, wn, ftype, analog, alloc);
+}
+
+Result<SosResult> cheby1_sos(i32 n, f64 rp_db, ArrayRef<f64> wn, FilterType ftype,
+                             Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult zpk,
+                    cheby1_zpk(n, rp_db, wn, ftype, false, scratch.allocator()));
+    return zp2sos(zpk.z.as_ref(), zpk.p.as_ref(), zpk.k, false, alloc);
+}
+
+Result<ZpkResult> cheby2_zpk(i32 n, f64 rs_db, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                             Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, cheb2ap(n, rs_db, scratch.allocator()));
+    return transform_proto_zpk(proto, wn, ftype, analog, alloc);
+}
+
+Result<SosResult> cheby2_sos(i32 n, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                             Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult zpk,
+                    cheby2_zpk(n, rs_db, wn, ftype, false, scratch.allocator()));
+    return zp2sos(zpk.z.as_ref(), zpk.p.as_ref(), zpk.k, false, alloc);
+}
+
+Result<ZpkResult> ellip_zpk(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                            bool analog, Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, ellipap(n, rp_db, rs_db, scratch.allocator()));
+    return transform_proto_zpk(proto, wn, ftype, analog, alloc);
+}
+
+Result<SosResult> ellip_sos(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                            Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult zpk,
+                    ellip_zpk(n, rp_db, rs_db, wn, ftype, false, scratch.allocator()));
+    return zp2sos(zpk.z.as_ref(), zpk.p.as_ref(), zpk.k, false, alloc);
+}
+
+Result<ZpkResult> besself_zpk(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                              BesselNorm norm, Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, besselap(n, norm, scratch.allocator()));
+    return transform_proto_zpk(proto, wn, ftype, analog, alloc);
+}
+
+Result<SosResult> besself_sos(i32 n, ArrayRef<f64> wn, FilterType ftype, BesselNorm norm,
+                              Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult zpk,
+                    besself_zpk(n, wn, ftype, false, norm, scratch.allocator()));
+    return zp2sos(zpk.z.as_ref(), zpk.p.as_ref(), zpk.k, false, alloc);
 }
 
 // ============================================================================

@@ -198,9 +198,8 @@ Error fir1_multiband(i32 order, ArrayRef<f64> wn, bool first_band_pass, ArrayRef
 
     for (usize i = 0; i < filt_len; ++i) {
         const f64 w =
-            window.empty()
-                ? ((order == 0) ? 1.0 : (0.54 - 0.46 * keel::cos(kTau * as<f64>(i) / as<f64>(order))))
-                : window[i];
+            window.empty() ? (0.54 - 0.46 * keel::cos(kTau * as<f64>(i) / as<f64>(order)))
+                           : window[i];
         out_b[i] *= w;
     }
 
@@ -292,8 +291,7 @@ Error fir2(i32 order, ArrayRef<f64> f, ArrayRef<f64> m, i32 npt_in, i32 lap_in,
 
     for (i32 k = 0; k < nn; ++k) {
         const f64 w = window.empty()
-                          ? ((nn == 1) ? 1.0
-                                       : (0.54 - 0.46 * keel::cos(kTau * as<f64>(k) / as<f64>(nn - 1))))
+                          ? (0.54 - 0.46 * keel::cos(kTau * as<f64>(k) / as<f64>(nn - 1)))
                           : window[as<usize>(k)];
         out_b[as<usize>(k)] = spec[as<usize>(k)].real() * w;
     }

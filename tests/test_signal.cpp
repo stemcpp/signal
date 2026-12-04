@@ -628,7 +628,7 @@ void test_multirate() {
     f64 conv_ref[6]{};
     CHECK(sig::conv_1d(x, h, conv_ref).is_ok());
     f64 y1[6]{};
-    CHECK(sig::upfirdn_length(4, 3, 1, 1) == 6);
+    static_assert(sig::upfirdn_length(4, 3, 1, 1) == 6);
     CHECK(sig::upfirdn(x, h, 1, 1, y1).is_ok());
     for (usize i = 0; i < 6; ++i) {
         CHECK_NEAR(y1[i], conv_ref[i], 1e-12);
@@ -1236,7 +1236,7 @@ void test_hardening_regressions() {
         CHECK(b9.value().p.size() == 9);
         CHECK_NEAR(b9.value().k, 1.0, 1e-14);
         CHECK(sig::besselap(-1).error().code == ErrorCode::InvalidArgument);
-        CHECK(sig::besselap(26).error().code == ErrorCode::InvalidArgument);
+        CHECK(sig::besselap(129).error().code == ErrorCode::InvalidArgument);
 
         const f64 wp_bp[2] = {0.2, 0.5}, ws_bp[2] = {0.1, 0.6};
         auto ord = sig::buttord(wp_bp, ws_bp, 3.0, 40.0, false);
@@ -1331,6 +1331,1485 @@ void test_hardening_regressions() {
     }
 }
 
+struct CountingAllocCtx {
+    Allocator* upstream = nullptr;
+    usize alloc_calls = 0;
+    usize realloc_calls = 0;
+    usize free_calls = 0;
+};
+
+void* counting_alloc_fn(void* ctx_ptr, usize size, usize align) noexcept {
+    auto* ctx = static_cast<CountingAllocCtx*>(ctx_ptr);
+    ++ctx->alloc_calls;
+    return ctx->upstream->alloc(ctx->upstream->ctx, size, align);
+}
+
+void* counting_realloc_fn(void* ctx_ptr, void* ptr, usize old_size, usize new_size,
+                          usize align) noexcept {
+    auto* ctx = static_cast<CountingAllocCtx*>(ctx_ptr);
+    ++ctx->realloc_calls;
+    return ctx->upstream->realloc(ctx->upstream->ctx, ptr, old_size, new_size, align);
+}
+
+void counting_free_fn(void* ctx_ptr, void* ptr, usize size, usize align) noexcept {
+    auto* ctx = static_cast<CountingAllocCtx*>(ctx_ptr);
+    ++ctx->free_calls;
+    ctx->upstream->free(ctx->upstream->ctx, ptr, size, align);
+}
+
+struct CountingAllocator {
+    CountingAllocCtx ctx{};
+    Allocator alloc{};
+
+    CountingAllocator() noexcept {
+        ctx.upstream = keel::default_allocator();
+        alloc.alloc = &counting_alloc_fn;
+        alloc.realloc = &counting_realloc_fn;
+        alloc.free = &counting_free_fn;
+        alloc.ctx = &ctx;
+    }
+
+    void reset_counts() noexcept {
+        ctx.alloc_calls = 0;
+        ctx.realloc_calls = 0;
+        ctx.free_calls = 0;
+    }
+
+    [[nodiscard]] usize heap_ops() const noexcept { return ctx.alloc_calls + ctx.realloc_calls; }
+};
+
+template <typename T, typename TapT>
+void ref_fir_causal(ArrayRef<TapT> b, ArrayRef<T> x, MutArrayRef<T> y) noexcept {
+    const usize nb = b.size();
+    const usize nx = x.size();
+    for (usize n = 0; n < nx; ++n) {
+        T acc{};
+        const usize m_max = (n + 1 < nb) ? (n + 1) : nb;
+        for (usize m = 0; m < m_max; ++m) {
+            acc = acc + x[n - m] * b[m];
+        }
+        y[n] = acc;
+    }
+}
+
+void check_complex_near(c64 a, c64 e, f64 tol, i32 line) {
+    check_near(a.re, e.re, tol, "c.re", line);
+    check_near(a.im, e.im, tol, "c.im", line);
+}
+
+void check_complex32_near(c32 a, c32 e, f64 tol, i32 line) {
+    check_near(as<f64>(a.re), as<f64>(e.re), tol, "c32.re", line);
+    check_near(as<f64>(a.im), as<f64>(e.im), tol, "c32.im", line);
+}
+
+void test_phase1_simd_fir() {
+    // 1. Real f64 & f32 SIMD FIR: short (<= 32 fast path), 1-tap, and long (> 64 blocked path)
+    const usize kN = 579;
+    Array<f64> x64(kN, 0.0);
+    Array<f32> x32(kN, 0.0f);
+    for (usize i = 0; i < kN; ++i) {
+        const f64 v = keel::sin(0.11 * as<f64>(i)) + 0.35 * keel::cos(0.43 * as<f64>(i));
+        x64[i] = v;
+        x32[i] = as<f32>(v);
+    }
+
+    const usize tap_counts[4] = {1, 7, 31, 73};
+    for (usize tc_idx = 0; tc_idx < 4; ++tc_idx) {
+        const usize nb = tap_counts[tc_idx];
+        Array<f64> b64(nb, 0.0);
+        Array<f32> b32(nb, 0.0f);
+        for (usize k = 0; k < nb; ++k) {
+            const f64 bk = keel::cos(0.27 * as<f64>(k + 1)) / as<f64>(k + 2);
+            b64[k] = bk;
+            b32[k] = as<f32>(bk);
+        }
+
+        Array<f64> y64(kN, 0.0), ref64(kN, 0.0), y64_df2t(kN, 0.0);
+        ref_fir_causal<f64, f64>(b64.as_ref(), x64.as_ref(), ref64.as_mut_ref());
+        CHECK(sig::fir_filter(b64.as_ref(), x64.as_ref(), y64.as_mut_ref()).is_ok());
+        const f64 a1_64[1] = {1.0};
+        CHECK(sig::filter_df2t(b64.as_ref(), a1_64, x64.as_ref(), y64_df2t.as_mut_ref()).is_ok());
+        for (usize i = 0; i < kN; ++i) {
+            CHECK_NEAR(y64[i], ref64[i], 1e-12);
+            CHECK_NEAR(y64_df2t[i], ref64[i], 1e-12);
+        }
+
+        // In-place & partial buffer overlap safety
+        Array<f64> ip64(kN + 8, 0.0);
+        for (usize i = 0; i < kN; ++i) ip64[i] = x64[i];
+        CHECK(sig::fir_filter(b64.as_ref(), ArrayRef<f64>(ip64.data(), kN),
+                              MutArrayRef<f64>(ip64.data(), kN))
+                  .is_ok());
+        for (usize i = 0; i < kN; ++i) CHECK_NEAR(ip64[i], ref64[i], 1e-12);
+
+        for (usize i = 0; i < kN; ++i) ip64[i] = x64[i];
+        CHECK(sig::fir_filter(b64.as_ref(), ArrayRef<f64>(ip64.data(), kN),
+                              MutArrayRef<f64>(ip64.data() + 3, kN))
+                  .is_ok());
+        for (usize i = 0; i < kN; ++i) CHECK_NEAR(ip64[i + 3], ref64[i], 1e-12);
+
+        // Stateful zi/zf chunked streaming (including chunks shorter than nb - 1)
+        const usize chunks[6] = {1, 3, 7, 16, 64, 211};
+        for (usize ci = 0; ci < 6; ++ci) {
+            const usize cs = chunks[ci];
+            Array<f64> zi(nb - 1, 0.0), zf(nb - 1, 0.0), y_chunk(kN, 0.0);
+            Array<f64> zi_df(nb - 1, 0.0), zf_df(nb - 1, 0.0), y_df(kN, 0.0);
+            usize pos = 0;
+            while (pos < kN) {
+                const usize rem = (kN - pos < cs) ? (kN - pos) : cs;
+                CHECK(sig::fir_filter(b64.as_ref(), x64.as_ref().slice(pos, rem), zi.as_ref(),
+                                      y_chunk.as_mut_ref().slice(pos, rem), zf.as_mut_ref())
+                          .is_ok());
+                CHECK(sig::filter_df2t(b64.as_ref(), a1_64, x64.as_ref().slice(pos, rem),
+                                       zi_df.as_ref(), y_df.as_mut_ref().slice(pos, rem),
+                                       zf_df.as_mut_ref())
+                          .is_ok());
+                for (usize s = 0; s < nb - 1; ++s) {
+                    CHECK_NEAR(zf[s], zf_df[s], 1e-12);
+                    zi[s] = zf[s];
+                    zi_df[s] = zf_df[s];
+                }
+                pos += rem;
+            }
+            for (usize i = 0; i < kN; ++i) {
+                CHECK_NEAR(y_chunk[i], ref64[i], 1e-12);
+                CHECK_NEAR(y_df[i], ref64[i], 1e-12);
+            }
+        }
+
+        // Single-precision f32
+        Array<f32> y32(kN, 0.0f), ref32(kN, 0.0f), y32_chunk(kN, 0.0f);
+        ref_fir_causal<f32, f32>(b32.as_ref(), x32.as_ref(), ref32.as_mut_ref());
+        CHECK(sig::fir_filter(b32.as_ref(), x32.as_ref(), y32.as_mut_ref()).is_ok());
+        Array<f32> zi32(nb - 1, 0.0f), zf32(nb - 1, 0.0f);
+        usize p32 = 0;
+        while (p32 < kN) {
+            const usize rem = (kN - p32 < 19) ? (kN - p32) : 19;
+            CHECK(sig::fir_filter(b32.as_ref(), x32.as_ref().slice(p32, rem), zi32.as_ref(),
+                                  y32_chunk.as_mut_ref().slice(p32, rem), zf32.as_mut_ref())
+                      .is_ok());
+            for (usize s = 0; s < nb - 1; ++s) zi32[s] = zf32[s];
+            p32 += rem;
+        }
+        for (usize i = 0; i < kN; ++i) {
+            CHECK_NEAR(as<f64>(y32[i]), as<f64>(ref32[i]), 1e-5);
+            CHECK_NEAR(as<f64>(y32_chunk[i]), as<f64>(ref32[i]), 1e-5);
+        }
+    }
+
+    // 2. Complex (c64, c32) and mixed real-taps + complex-IQ ((f64,c64), (f32,c32))
+    const usize kNc = 263;
+    Array<c64> xc64(kNc, c64{}), bc64(37, c64{}), yc64(kNc, c64{}), refc64(kNc, c64{});
+    Array<c32> xc32(kNc, c32{}), bc32(37, c32{}), yc32(kNc, c32{}), refc32(kNc, c32{});
+    Array<f64> br64(25, 0.0);
+    Array<f32> br32(25, 0.0f);
+    for (usize i = 0; i < kNc; ++i) {
+        xc64[i] = c64(keel::cos(0.13 * as<f64>(i)), keel::sin(0.29 * as<f64>(i)));
+        xc32[i] = c32(as<f32>(xc64[i].re), as<f32>(xc64[i].im));
+    }
+    for (usize k = 0; k < 37; ++k) {
+        bc64[k] = c64(0.5 / as<f64>(k + 1), -0.25 * keel::sin(0.4 * as<f64>(k)));
+        bc32[k] = c32(as<f32>(bc64[k].re), as<f32>(bc64[k].im));
+    }
+    for (usize k = 0; k < 25; ++k) {
+        br64[k] = keel::sin(0.31 * as<f64>(k + 1)) / as<f64>(k + 2);
+        br32[k] = as<f32>(br64[k]);
+    }
+
+    ref_fir_causal<c64, c64>(bc64.as_ref(), xc64.as_ref(), refc64.as_mut_ref());
+    ref_fir_causal<c32, c32>(bc32.as_ref(), xc32.as_ref(), refc32.as_mut_ref());
+    CHECK(sig::fir_filter(bc64.as_ref(), xc64.as_ref(), yc64.as_mut_ref()).is_ok());
+    CHECK(sig::fir_filter(bc32.as_ref(), xc32.as_ref(), yc32.as_mut_ref()).is_ok());
+    const c32 a1_c32[1] = {c32(1.0f, 0.0f)};
+    Array<c32> yc32_df(kNc, c32{});
+    CHECK(sig::filter_df2t(bc32.as_ref(), a1_c32, xc32.as_ref(), yc32_df.as_mut_ref()).is_ok());
+    for (usize i = 0; i < kNc; ++i) {
+        check_complex_near(yc64[i], refc64[i], 1e-12, __LINE__);
+        check_complex32_near(yc32[i], refc32[i], 1e-5, __LINE__);
+        check_complex32_near(yc32_df[i], refc32[i], 1e-5, __LINE__);
+    }
+
+    // Mixed real taps over complex IQ + stateful chunked continuity
+    Array<c64> ref_mix64(kNc, c64{}), y_mix64(kNc, c64{}), y_mix64_ch(kNc, c64{});
+    Array<c32> ref_mix32(kNc, c32{}), y_mix32(kNc, c32{}), y_mix32_ch(kNc, c32{});
+    ref_fir_causal<c64, f64>(br64.as_ref(), xc64.as_ref(), ref_mix64.as_mut_ref());
+    ref_fir_causal<c32, f32>(br32.as_ref(), xc32.as_ref(), ref_mix32.as_mut_ref());
+    CHECK(sig::fir_filter(br64.as_ref(), xc64.as_ref(), y_mix64.as_mut_ref()).is_ok());
+    CHECK(sig::fir_filter(br32.as_ref(), xc32.as_ref(), y_mix32.as_mut_ref()).is_ok());
+
+    Array<c64> zim64(24, c64{}), zfm64(24, c64{});
+    Array<c32> zim32(24, c32{}), zfm32(24, c32{});
+    usize pm = 0;
+    while (pm < kNc) {
+        const usize rem = (kNc - pm < 11) ? (kNc - pm) : 11;
+        CHECK(sig::fir_filter(br64.as_ref(), xc64.as_ref().slice(pm, rem), zim64.as_ref(),
+                              y_mix64_ch.as_mut_ref().slice(pm, rem), zfm64.as_mut_ref())
+                  .is_ok());
+        CHECK(sig::fir_filter(br32.as_ref(), xc32.as_ref().slice(pm, rem), zim32.as_ref(),
+                              y_mix32_ch.as_mut_ref().slice(pm, rem), zfm32.as_mut_ref())
+                  .is_ok());
+        for (usize s = 0; s < 24; ++s) {
+            zim64[s] = zfm64[s];
+            zim32[s] = zfm32[s];
+        }
+        pm += rem;
+    }
+    for (usize i = 0; i < kNc; ++i) {
+        check_complex_near(y_mix64[i], ref_mix64[i], 1e-12, __LINE__);
+        check_complex_near(y_mix64_ch[i], ref_mix64[i], 1e-12, __LINE__);
+        check_complex32_near(y_mix32[i], ref_mix32[i], 1e-5, __LINE__);
+        check_complex32_near(y_mix32_ch[i], ref_mix32[i], 1e-5, __LINE__);
+    }
+
+    // General IIR filter_df2t f32 & c32
+    const f32 bi32[3] = {0.2f, 0.3f, 0.1f};
+    const f32 ai32[3] = {1.0f, -0.5f, 0.2f};
+    const f64 bi64[3] = {0.2, 0.3, 0.1};
+    const f64 ai64[3] = {1.0, -0.5, 0.2};
+    Array<f32> yi32(kN, 0.0f);
+    Array<f64> yi64(kN, 0.0);
+    CHECK(sig::filter_df2t(bi32, ai32, x32.as_ref(), yi32.as_mut_ref()).is_ok());
+    CHECK(sig::filter_df2t(bi64, ai64, x64.as_ref(), yi64.as_mut_ref()).is_ok());
+    for (usize i = 0; i < kN; ++i) CHECK_NEAR(as<f64>(yi32[i]), yi64[i], 2e-5);
+
+    // Validation errors
+    Array<f64> empty_b;
+    CHECK(sig::fir_filter(empty_b.as_ref(), x64.as_ref(), yi64.as_mut_ref()).code ==
+          ErrorCode::InvalidArgument);
+    CHECK(sig::fir_filter(br64.as_ref(), x64.as_ref(), yi64.as_mut_ref().slice(0, 10)).code ==
+          ErrorCode::InvalidArgument);
+}
+
+void test_phase1_simd_biquad_and_sos() {
+    // 1. Block State-Space SIMD biquad_df2t / biquad_df2t_state / biquad_zi (f64 & f32)
+    const usize kN = 317;
+    Array<f64> x64(kN, 0.0), y64(kN, 0.0), y64_ref(kN, 0.0);
+    Array<f32> x32(kN, 0.0f), y32(kN, 0.0f), y32_ref(kN, 0.0f);
+    for (usize i = 0; i < kN; ++i) {
+        x64[i] = keel::sin(0.07 * as<f64>(i)) - 0.4 * keel::cos(0.61 * as<f64>(i));
+        x32[i] = as<f32>(x64[i]);
+    }
+
+    const sig::BiquadCoeffsF64 c64_bq{0.206572083826148, 0.413144167652296, 0.206572083826148,
+                                      -0.369527377351241, 0.195815712655833};
+    const sig::BiquadCoeffsF32 c32_bq{as<f32>(c64_bq.b0), as<f32>(c64_bq.b1), as<f32>(c64_bq.b2),
+                                      as<f32>(c64_bq.a1), as<f32>(c64_bq.a2)};
+    const f64 b_arr64[3] = {c64_bq.b0, c64_bq.b1, c64_bq.b2};
+    const f64 a_arr64[3] = {1.0, c64_bq.a1, c64_bq.a2};
+    const f32 b_arr32[3] = {c32_bq.b0, c32_bq.b1, c32_bq.b2};
+    const f32 a_arr32[3] = {1.0f, c32_bq.a1, c32_bq.a2};
+
+    CHECK(sig::biquad_df2t(c64_bq, x64.as_ref(), y64.as_mut_ref()).is_ok());
+    CHECK(sig::filter_df2t(b_arr64, a_arr64, x64.as_ref(), y64_ref.as_mut_ref()).is_ok());
+    CHECK(sig::biquad_df2t(c32_bq, x32.as_ref(), y32.as_mut_ref()).is_ok());
+    CHECK(sig::filter_df2t(b_arr32, a_arr32, x32.as_ref(), y32_ref.as_mut_ref()).is_ok());
+    for (usize i = 0; i < kN; ++i) {
+        CHECK_NEAR(y64[i], y64_ref[i], 1e-12);
+        CHECK_NEAR(as<f64>(y32[i]), as<f64>(y32_ref[i]), 2e-5);
+    }
+
+    // Chunked biquad_df2t_state continuity
+    sig::BiquadState st64{};
+    sig::BiquadStateF32 st32{};
+    Array<f64> y64_ch(kN, 0.0);
+    Array<f32> y32_ch(kN, 0.0f);
+    usize p = 0;
+    const usize bq_steps[4] = {1, 5, 16, 47};
+    usize step_i = 0;
+    while (p < kN) {
+        const usize cs = bq_steps[step_i % 4];
+        ++step_i;
+        const usize rem = (kN - p < cs) ? (kN - p) : cs;
+        auto r64 = sig::biquad_df2t_state(c64_bq, x64.as_ref().slice(p, rem), st64,
+                                          y64_ch.as_mut_ref().slice(p, rem));
+        auto r32 = sig::biquad_df2t_state(c32_bq, x32.as_ref().slice(p, rem), st32,
+                                          y32_ch.as_mut_ref().slice(p, rem));
+        CHECK(r64.is_ok());
+        CHECK(r32.is_ok());
+        st64 = r64.value();
+        st32 = r32.value();
+        p += rem;
+    }
+    for (usize i = 0; i < kN; ++i) {
+        CHECK_NEAR(y64_ch[i], y64_ref[i], 1e-12);
+        CHECK_NEAR(as<f64>(y32_ch[i]), as<f64>(y32_ref[i]), 2e-5);
+    }
+
+    // biquad_zi steady-state unit step check
+    Array<f64> ones64(33, 1.0), y_ss64(33, 0.0);
+    Array<f32> ones32(33, 1.0f), y_ss32(33, 0.0f);
+    const auto zi64 = sig::biquad_zi(c64_bq);
+    const auto zi32 = sig::biquad_zi(c32_bq);
+    CHECK(sig::biquad_df2t_state(c64_bq, ones64.as_ref(), zi64, y_ss64.as_mut_ref()).is_ok());
+    CHECK(sig::biquad_df2t_state(c32_bq, ones32.as_ref(), zi32, y_ss32.as_mut_ref()).is_ok());
+    const f64 dc_gain = (c64_bq.b0 + c64_bq.b1 + c64_bq.b2) / (1.0 + c64_bq.a1 + c64_bq.a2);
+    for (usize i = 0; i < 33; ++i) {
+        CHECK_NEAR(y_ss64[i], dc_gain, 1e-13);
+        CHECK_NEAR(as<f64>(y_ss32[i]), dc_gain, 1e-5);
+    }
+
+    // 2. L1-tiled sosfilt (N = 2600 > 2 * 1024 tiles), SosResult, SosResultF32, and sosfiltfilt
+    const f64 wn[1] = {0.25};
+    auto sos_res = sig::butter_sos(12, wn, sig::FilterType::Lowpass);
+    CHECK(sos_res.is_ok());
+    const auto& sos64 = sos_res.value();
+    CHECK(sos64.num_sections == 6);
+    CHECK(sos64.gain < 1.0 && sos64.gain > 0.0);
+
+    auto sos_emb = sos64.with_embedded_gain();
+    CHECK(sos_emb.is_ok());
+    CHECK_NEAR(sos_emb.value().gain, 1.0, 1e-15);
+
+    auto sos32_res = sos64.to_f32();
+    CHECK(sos32_res.is_ok());
+    const auto& sos32 = sos32_res.value();
+    CHECK_NEAR(as<f64>(sos32.gain), 1.0, 1e-7);
+
+    const usize kLongN = 2600;
+    Array<f64> xl64(kLongN, 0.0), yl64(kLongN, 0.0), yl64_emb(kLongN, 0.0), yl64_ch(kLongN, 0.0);
+    Array<f32> xl32(kLongN, 0.0f), yl32(kLongN, 0.0f), yl32_ch(kLongN, 0.0f);
+    for (usize i = 0; i < kLongN; ++i) {
+        xl64[i] = keel::sin(0.05 * as<f64>(i)) + 0.5 * keel::sin(1.9 * as<f64>(i));
+        xl32[i] = as<f32>(xl64[i]);
+    }
+
+    CountingAllocator ca;
+    CHECK(sig::sosfilt(sos64, xl64.as_ref(), yl64.as_mut_ref(), &ca.alloc).is_ok());
+    CHECK(sig::sosfilt(sos_emb.value().view(), xl64.as_ref(), yl64_emb.as_mut_ref(), &ca.alloc)
+              .is_ok());
+    CHECK(sig::sosfilt(sos32, xl32.as_ref(), yl32.as_mut_ref(), &ca.alloc).is_ok());
+    // Stack path for <= 32 sections & non-overlapping x/y must do 0 heap allocations
+    CHECK(ca.heap_ops() == 0);
+
+    for (usize i = 0; i < kLongN; ++i) {
+        CHECK_NEAR(yl64[i], yl64_emb[i], 1e-12);
+        CHECK_NEAR(as<f64>(yl32[i]), yl64[i], 2e-4);
+    }
+
+    // Chunked sosfilt zi/zf continuity across L1 tile boundaries
+    Array<f64> zi_s64(12, 0.0), zf_s64(12, 0.0);
+    Array<f32> zi_s32(12, 0.0f), zf_s32(12, 0.0f);
+    usize ps = 0;
+    const usize sos_chunks[4] = {1, 17, 300, 1150};
+    usize sci = 0;
+    while (ps < kLongN) {
+        const usize cs = sos_chunks[sci % 4];
+        ++sci;
+        const usize rem = (kLongN - ps < cs) ? (kLongN - ps) : cs;
+        CHECK(sig::sosfilt(sos64, xl64.as_ref().slice(ps, rem), zi_s64.as_ref(),
+                           yl64_ch.as_mut_ref().slice(ps, rem), zf_s64.as_mut_ref())
+                  .is_ok());
+        CHECK(sig::sosfilt(sos32, xl32.as_ref().slice(ps, rem), zi_s32.as_ref(),
+                           yl32_ch.as_mut_ref().slice(ps, rem), zf_s32.as_mut_ref())
+                  .is_ok());
+        for (usize k = 0; k < 12; ++k) {
+            zi_s64[k] = zf_s64[k];
+            zi_s32[k] = zf_s32[k];
+        }
+        ps += rem;
+    }
+    for (usize i = 0; i < kLongN; ++i) {
+        CHECK_NEAR(yl64_ch[i], yl64[i], 1e-12);
+        CHECK_NEAR(as<f64>(yl32_ch[i]), as<f64>(yl32[i]), 2e-5);
+    }
+
+    // sosfiltfilt f64, f32, SosResult & SosResultF32
+    const usize kFfN = 256;
+    Array<f64> xff64(kFfN, 0.0), yff64(kFfN, 0.0), yff64_mat(kFfN, 0.0);
+    Array<f32> xff32(kFfN, 0.0f), yff32(kFfN, 0.0f), yff32_mat(kFfN, 0.0f);
+    for (usize i = 0; i < kFfN; ++i) {
+        xff64[i] = keel::cos(0.08 * as<f64>(i)) + 0.25 * keel::sin(2.4 * as<f64>(i));
+        xff32[i] = as<f32>(xff64[i]);
+    }
+    CHECK(sig::sosfiltfilt(sos64, xff64.as_ref(), yff64.as_mut_ref()).is_ok());
+    CHECK(sig::sosfiltfilt(sos_emb.value().view(), xff64.as_ref(), yff64_mat.as_mut_ref()).is_ok());
+    CHECK(sig::sosfiltfilt(sos32, xff32.as_ref(), yff32.as_mut_ref()).is_ok());
+    CHECK(sig::sosfiltfilt(sos32.view(), xff32.as_ref(), yff32_mat.as_mut_ref()).is_ok());
+    for (usize i = 0; i < kFfN; ++i) {
+        CHECK_NEAR(yff64[i], yff64_mat[i], 1e-11);
+        CHECK_NEAR(as<f64>(yff32[i]), yff64[i], 5e-4);
+        CHECK_NEAR(as<f64>(yff32_mat[i]), as<f64>(yff32[i]), 1e-5);
+    }
+}
+
+f64 eval_sos_mag_z(const sig::SosResult& sos, f64 w_rad) noexcept {
+    const c64 em1(keel::cos(-w_rad), keel::sin(-w_rad));
+    const c64 em2(keel::cos(-2.0 * w_rad), keel::sin(-2.0 * w_rad));
+    const auto v = sos.view();
+    f64 log_mag = keel::log(keel::abs(sos.gain));
+    for (usize s = 0; s < sos.num_sections; ++s) {
+        const c64 num = v(s, 0) + v(s, 1) * em1 + v(s, 2) * em2;
+        const c64 den = v(s, 3) + v(s, 4) * em1 + v(s, 5) * em2;
+        const f64 num_abs = keel::hypot(num.re, num.im);
+        const f64 den_abs = keel::hypot(den.re, den.im);
+        if (num_abs == 0.0) return 0.0;
+        log_mag += keel::log(num_abs) - keel::log(den_abs);
+    }
+    return keel::exp(log_mag);
+}
+
+bool sos_is_stable(const sig::SosResult& sos) noexcept {
+    const auto v = sos.view();
+    for (usize s = 0; s < sos.num_sections; ++s) {
+        if (keel::abs(v(s, 3) - 1.0) > 1e-12) return false;
+        const f64 a1 = v(s, 4);
+        const f64 a2 = v(s, 5);
+        // Jury stability test for 1 + a1*z^{-1} + a2*z^{-2}: |a2| < 1 and |a1| < 1 + a2
+        if (!(keel::abs(a2) < 1.0 && keel::abs(a1) < 1.0 + a2)) return false;
+    }
+    return true;
+}
+
+void test_phase1_direct_zpk_sos_and_bessel() {
+    // 1. bilinear_zpk with & without frequency prewarping
+    {
+        const f64 wn_an[1] = {keel::kTau * 250.0};
+        auto tf_a = sig::butter(4, wn_an, sig::FilterType::Lowpass, true);
+        auto lp = sig::butter_zpk(4, wn_an, sig::FilterType::Lowpass, true);
+        CHECK(tf_a.is_ok() && lp.is_ok());
+
+        // Compare bilinear_zpk(fp = 0) with bilinear(b, a)
+        auto tf_d = sig::bilinear(tf_a.value().b.as_ref(), tf_a.value().a.as_ref(), 2000.0, 0.0);
+        auto zpk_d = sig::bilinear_zpk(lp.value().z.as_ref(), lp.value().p.as_ref(), lp.value().k,
+                                       2000.0, 0.0);
+        CHECK(tf_d.is_ok() && zpk_d.is_ok());
+        auto sos_d = sig::zp2sos(zpk_d.value().z.as_ref(), zpk_d.value().p.as_ref(),
+                                 zpk_d.value().k, false);
+        CHECK(sos_d.is_ok());
+        const f64 w_test[3] = {0.1, 0.7, 1.5};
+        c64 h_tf[3]{};
+        CHECK(sig::freqz(tf_d.value().b.as_ref(), tf_d.value().a.as_ref(), w_test, h_tf).is_ok());
+        for (usize i = 0; i < 3; ++i) {
+            CHECK_NEAR(eval_sos_mag_z(sos_d.value(), w_test[i]),
+                       keel::hypot(h_tf[i].re, h_tf[i].im), 1e-11);
+        }
+
+        // Prewarped bilinear_zpk at fp = 250 Hz hits exact -3 dB (1/sqrt(2)) at w = 2*pi*250/2000
+        auto zpk_pw = sig::bilinear_zpk(lp.value().z.as_ref(), lp.value().p.as_ref(), lp.value().k,
+                                        2000.0, 250.0);
+        CHECK(zpk_pw.is_ok());
+        auto sos_pw = sig::zp2sos(zpk_pw.value().z.as_ref(), zpk_pw.value().p.as_ref(),
+                                  zpk_pw.value().k, false);
+        CHECK(sos_pw.is_ok());
+        const f64 w_cut = keel::kTau * 250.0 / 2000.0;
+        CHECK_NEAR(eval_sos_mag_z(sos_pw.value(), w_cut), keel::kInvSqrt2, 1e-12);
+    }
+
+    // 2. BesselNorm::{Phase, Delay, Mag} on analog prototypes (n = 5, 20, and 128)
+    const i32 bessel_orders[3] = {5, 20, 128};
+    for (usize oi = 0; oi < 3; ++oi) {
+        const i32 n = bessel_orders[oi];
+        auto bp_phase = sig::besselap(n, sig::BesselNorm::Phase);
+        auto bp_delay = sig::besselap(n, sig::BesselNorm::Delay);
+        auto bp_mag = sig::besselap(n, sig::BesselNorm::Mag);
+        CHECK(bp_phase.is_ok() && bp_delay.is_ok() && bp_mag.is_ok());
+
+        // Phase norm: product of |p_i| == 1 and k == 1
+        f64 sum_log_r = 0.0;
+        for (usize i = 0; i < bp_phase.value().p.size(); ++i) {
+            CHECK(bp_phase.value().p[i].re < 0.0);
+            sum_log_r +=
+                keel::log(keel::hypot(bp_phase.value().p[i].re, bp_phase.value().p[i].im));
+        }
+        CHECK_NEAR(sum_log_r, 0.0, 1e-11);
+        CHECK_NEAR(bp_phase.value().k, 1.0, 1e-12);
+
+        // Delay norm: DC group delay tau(0) = sum_i (-Re(p_i) / |p_i|^2) == 1.0 s
+        f64 tau0 = 0.0;
+        for (usize i = 0; i < bp_delay.value().p.size(); ++i) {
+            const c64 pi = bp_delay.value().p[i];
+            tau0 += (-pi.re) / (pi.re * pi.re + pi.im * pi.im);
+        }
+        CHECK_NEAR(tau0, 1.0, 1e-11);
+
+        // Mag norm: |H(j * 1.0)| == 1 / sqrt(2)
+        f64 log_mag_1 = keel::log(bp_mag.value().k);
+        for (usize i = 0; i < bp_mag.value().p.size(); ++i) {
+            const c64 diff = c64(0.0, 1.0) - bp_mag.value().p[i];
+            log_mag_1 -= keel::log(keel::hypot(diff.re, diff.im));
+        }
+        CHECK_NEAR(keel::exp(log_mag_1), keel::kInvSqrt2, 1e-11);
+    }
+
+    // 3. High-order direct ZPK & SOS digital designs (n = 32 and n = 64, LP/HP/BP/BS)
+    const f64 wn_lp[1] = {0.3};
+    const f64 wn_hp[1] = {0.4};
+    const f64 wn_bp[2] = {0.25, 0.55};
+    const f64 wn_bs[2] = {0.25, 0.55};
+
+    // Butterworth n = 32 & n = 64
+    {
+        auto b32_lp = sig::butter_sos(32, wn_lp, sig::FilterType::Lowpass);
+        auto b64_lp = sig::butter_sos(64, wn_lp, sig::FilterType::Lowpass);
+        auto b32_hp = sig::butter_sos(32, wn_hp, sig::FilterType::Highpass);
+        auto b32_bp = sig::butter_sos(32, wn_bp, sig::FilterType::Bandpass);
+        auto b32_bs = sig::butter_sos(32, wn_bs, sig::FilterType::Bandstop);
+        auto bz64 = sig::butter_zpk(64, wn_lp, sig::FilterType::Lowpass);
+        CHECK(b32_lp.is_ok() && b64_lp.is_ok() && b32_hp.is_ok() && b32_bp.is_ok() &&
+              b32_bs.is_ok() && bz64.is_ok());
+        CHECK(bz64.value().p.size() == 64);
+        CHECK(sos_is_stable(b32_lp.value()) && sos_is_stable(b64_lp.value()));
+        CHECK(sos_is_stable(b32_hp.value()) && sos_is_stable(b32_bp.value()) &&
+              sos_is_stable(b32_bs.value()));
+
+        CHECK_NEAR(eval_sos_mag_z(b64_lp.value(), 0.0), 1.0, 1e-10);
+        CHECK_NEAR(eval_sos_mag_z(b64_lp.value(), 0.3 * keel::kPi), keel::kInvSqrt2, 1e-9);
+        CHECK(eval_sos_mag_z(b64_lp.value(), 0.6 * keel::kPi) < 1e-12);
+
+        CHECK_NEAR(eval_sos_mag_z(b32_hp.value(), keel::kPi), 1.0, 1e-10);
+        CHECK_NEAR(eval_sos_mag_z(b32_hp.value(), 0.4 * keel::kPi), keel::kInvSqrt2, 1e-9);
+        CHECK(eval_sos_mag_z(b32_hp.value(), 0.15 * keel::kPi) < 1e-10);
+
+        CHECK_NEAR(eval_sos_mag_z(b32_bp.value(), 0.4 * keel::kPi), 1.0, 1e-6);
+        CHECK(eval_sos_mag_z(b32_bp.value(), 0.05 * keel::kPi) < 1e-12);
+        CHECK(eval_sos_mag_z(b32_bp.value(), 0.85 * keel::kPi) < 1e-12);
+
+        CHECK_NEAR(eval_sos_mag_z(b32_bs.value(), 0.0), 1.0, 1e-10);
+        CHECK_NEAR(eval_sos_mag_z(b32_bs.value(), keel::kPi), 1.0, 1e-10);
+        CHECK(eval_sos_mag_z(b32_bs.value(), 0.4 * keel::kPi) < 1e-10);
+
+        // Verify f32 SOS conversion & time-domain filtering at order 64 without overflow!
+        auto b64_f32 = b64_lp.value().to_f32();
+        CHECK(b64_f32.is_ok());
+        Array<f32> x_pass(512, 0.0f), y_pass(512, 0.0f);
+        for (usize i = 0; i < 512; ++i) {
+            x_pass[i] = keel::sin(as<f32>(0.1 * keel::kPi * as<f64>(i)));
+        }
+        CHECK(sig::sosfilt(b64_f32.value(), x_pass.as_ref(), y_pass.as_mut_ref()).is_ok());
+        f32 peak = 0.0f;
+        for (usize i = 256; i < 512; ++i) {
+            CHECK(keel::is_finite(y_pass[i]));
+            const f32 a = keel::abs(y_pass[i]);
+            if (a > peak) peak = a;
+        }
+        CHECK_NEAR(as<f64>(peak), 1.0, 2e-2);
+    }
+
+    // Chebyshev I, Chebyshev II, Elliptic & Bessel at order 32 / 64
+    {
+        auto c1_32 = sig::cheby1_sos(32, 0.5, wn_lp, sig::FilterType::Lowpass);
+        auto c2_32 = sig::cheby2_sos(32, 60.0, wn_lp, sig::FilterType::Lowpass);
+        auto el_24 = sig::ellip_sos(24, 0.5, 80.0, wn_lp, sig::FilterType::Lowpass);
+        auto el_32_bs = sig::ellip_sos(16, 0.5, 70.0, wn_bs, sig::FilterType::Bandstop);
+        auto be_32_mag =
+            sig::besself_sos(32, wn_lp, sig::FilterType::Lowpass, sig::BesselNorm::Mag);
+        auto be_64_ph =
+            sig::besself_sos(64, wn_lp, sig::FilterType::Lowpass, sig::BesselNorm::Phase);
+        auto be_16_dl =
+            sig::besself_sos(16, wn_hp, sig::FilterType::Highpass, sig::BesselNorm::Delay);
+
+        CHECK(c1_32.is_ok() && c2_32.is_ok() && el_24.is_ok() && el_32_bs.is_ok() &&
+              be_32_mag.is_ok() && be_64_ph.is_ok() && be_16_dl.is_ok());
+        CHECK(sos_is_stable(c1_32.value()) && sos_is_stable(c2_32.value()));
+        CHECK(sos_is_stable(el_24.value()) && sos_is_stable(el_32_bs.value()));
+        CHECK(sos_is_stable(be_32_mag.value()) && sos_is_stable(be_64_ph.value()) &&
+              sos_is_stable(be_16_dl.value()));
+
+        const f64 rp_lin = keel::pow(10.0, -0.5 / 20.0);
+        CHECK(eval_sos_mag_z(c1_32.value(), 0.1 * keel::kPi) >= rp_lin - 1e-6);
+        CHECK(eval_sos_mag_z(c1_32.value(), 0.45 * keel::kPi) < 1e-8);
+
+        CHECK_NEAR(eval_sos_mag_z(c2_32.value(), 0.0), 1.0, 1e-10);
+        CHECK(eval_sos_mag_z(c2_32.value(), 0.35 * keel::kPi) <= 1e-3 + 1e-6);
+
+        CHECK(eval_sos_mag_z(el_24.value(), 0.28 * keel::kPi) >= rp_lin - 1e-6);
+        CHECK(eval_sos_mag_z(el_24.value(), 0.32 * keel::kPi) <= 1e-4 + 1e-6);
+
+        CHECK_NEAR(eval_sos_mag_z(be_32_mag.value(), 0.0), 1.0, 1e-9);
+        CHECK_NEAR(eval_sos_mag_z(be_32_mag.value(), 0.3 * keel::kPi), keel::kInvSqrt2, 1e-8);
+        CHECK_NEAR(eval_sos_mag_z(be_64_ph.value(), 0.0), 1.0, 1e-8);
+        CHECK_NEAR(eval_sos_mag_z(be_16_dl.value(), keel::kPi), 1.0, 1e-9);
+    }
+}
+
+template <typename T>
+f64 eval_biquad_mag(const sig::BiquadCoeffs<T>& c, f64 w_rad) noexcept {
+    const c64 em1(keel::cos(-w_rad), keel::sin(-w_rad));
+    const c64 em2(keel::cos(-2.0 * w_rad), keel::sin(-2.0 * w_rad));
+    const c64 num = as<f64>(c.b0) + as<f64>(c.b1) * em1 + as<f64>(c.b2) * em2;
+    const c64 den = 1.0 + as<f64>(c.a1) * em1 + as<f64>(c.a2) * em2;
+    return keel::hypot(num.re, num.im) / keel::hypot(den.re, den.im);
+}
+
+void test_phase1_rbj_biquad_eq() {
+    const f64 fs = 48000.0;
+    const f64 f0 = 1000.0;
+    const f64 q = keel::kInvSqrt2;
+    const f64 w0 = keel::kTau * f0 / fs;
+
+    auto lp = sig::biquad_lowpass<f64>(f0, fs, q);
+    auto hp = sig::biquad_highpass<f64>(f0, fs, q);
+    auto bps = sig::biquad_bandpass_skirt<f64>(f0, fs, 2.0);
+    auto bpp = sig::biquad_bandpass_peak<f64>(f0, fs, 2.0);
+    auto nch = sig::biquad_notch<f64>(f0, fs, 4.0);
+    auto ap = sig::biquad_allpass<f64>(f0, fs, 1.5);
+    auto pk = sig::biquad_peaking_db<f64>(f0, fs, 1.2, 6.0);
+    auto ls = sig::biquad_lowshelf_db<f64>(f0, fs, 1.0, 6.0);
+    auto hs = sig::biquad_highshelf_db<f64>(f0, fs, 1.0, -6.0);
+    auto dc = sig::biquad_dc_block<f64>(0.995);
+
+    CHECK(lp.is_ok() && hp.is_ok() && bps.is_ok() && bpp.is_ok() && nch.is_ok());
+    CHECK(ap.is_ok() && pk.is_ok() && ls.is_ok() && hs.is_ok() && dc.is_ok());
+
+    CHECK_NEAR(eval_biquad_mag(lp.value(), 0.0), 1.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(lp.value(), w0), keel::kInvSqrt2, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(lp.value(), keel::kPi), 0.0, 1e-13);
+
+    CHECK_NEAR(eval_biquad_mag(hp.value(), 0.0), 0.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(hp.value(), w0), keel::kInvSqrt2, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(hp.value(), keel::kPi), 1.0, 1e-13);
+
+    CHECK_NEAR(eval_biquad_mag(bps.value(), 0.0), 0.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(bps.value(), w0), 2.0, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(bps.value(), keel::kPi), 0.0, 1e-13);
+
+    CHECK_NEAR(eval_biquad_mag(bpp.value(), 0.0), 0.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(bpp.value(), w0), 1.0, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(bpp.value(), keel::kPi), 0.0, 1e-13);
+
+    CHECK_NEAR(eval_biquad_mag(nch.value(), 0.0), 1.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(nch.value(), w0), 0.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(nch.value(), keel::kPi), 1.0, 1e-13);
+
+    CHECK_NEAR(eval_biquad_mag(ap.value(), 0.0), 1.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(ap.value(), 0.3 * w0), 1.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(ap.value(), w0), 1.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(ap.value(), keel::kPi), 1.0, 1e-13);
+
+    const f64 g6 = keel::pow(10.0, 6.0 / 20.0);
+    const f64 g3 = keel::pow(10.0, 3.0 / 20.0);
+    CHECK_NEAR(eval_biquad_mag(pk.value(), 0.0), 1.0, 1e-13);
+    CHECK_NEAR(eval_biquad_mag(pk.value(), w0), g6, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(pk.value(), keel::kPi), 1.0, 1e-13);
+
+    CHECK_NEAR(eval_biquad_mag(ls.value(), 0.0), g6, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(ls.value(), w0), g3, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(ls.value(), keel::kPi), 1.0, 1e-12);
+
+    CHECK_NEAR(eval_biquad_mag(hs.value(), 0.0), 1.0, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(hs.value(), w0), 1.0 / g3, 1e-12);
+    CHECK_NEAR(eval_biquad_mag(hs.value(), keel::kPi), 1.0 / g6, 1e-12);
+
+    CHECK_NEAR(eval_biquad_mag(dc.value(), 0.0), 0.0, 1e-14);
+    CHECK_NEAR(eval_biquad_mag(dc.value(), keel::kPi), 1.0, 1e-14);
+    CHECK(eval_biquad_mag(dc.value(), w0) > 0.999);
+
+    // f32 RBJ variants match f64
+    auto pk32 = sig::biquad_peaking_db<f32>(1000.0f, 48000.0f, 1.2f, 6.0f);
+    auto ls32 = sig::biquad_lowshelf_db<f32>(1000.0f, 48000.0f, 1.0f, 6.0f);
+    auto dc32 = sig::biquad_dc_block<f32>(0.995f);
+    CHECK(pk32.is_ok() && ls32.is_ok() && dc32.is_ok());
+    CHECK_NEAR(eval_biquad_mag(pk32.value(), w0), g6, 5e-5);
+    CHECK_NEAR(eval_biquad_mag(ls32.value(), 0.0), g6, 5e-5);
+    CHECK_NEAR(eval_biquad_mag(dc32.value(), 0.0), 0.0, 1e-6);
+
+    // Validation checks
+    CHECK(sig::biquad_lowpass<f64>(0.0, fs, q).error().code == ErrorCode::InvalidArgument);
+    CHECK(sig::biquad_lowpass<f64>(24000.0, fs, q).error().code == ErrorCode::InvalidArgument);
+    CHECK(sig::biquad_lowpass<f64>(f0, 0.0, q).error().code == ErrorCode::InvalidArgument);
+    CHECK(sig::biquad_lowpass<f64>(f0, fs, 0.0).error().code == ErrorCode::InvalidArgument);
+    CHECK(sig::biquad_dc_block<f64>(1.0).error().code == ErrorCode::InvalidArgument);
+    CHECK(sig::biquad_dc_block<f64>(0.0).error().code == ErrorCode::InvalidArgument);
+}
+
+void test_phase1_f32_c32_overloads() {
+    // 1. All 15 f32 window functions vs f64
+    {
+        const usize kW = 32;
+        f64 w64[kW]{};
+        f32 w32[kW]{};
+        auto cmp_win = [&]() {
+            for (usize i = 0; i < kW; ++i) CHECK_NEAR(as<f64>(w32[i]), w64[i], 1e-6);
+        };
+        sig::rectwin(MutArrayRef<f64>(w64, kW));
+        sig::rectwin(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::hann(MutArrayRef<f64>(w64, kW));
+        sig::hann(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::hamming(MutArrayRef<f64>(w64, kW));
+        sig::hamming(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::blackman(MutArrayRef<f64>(w64, kW));
+        sig::blackman(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::bartlett(MutArrayRef<f64>(w64, kW));
+        sig::bartlett(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::triang(MutArrayRef<f64>(w64, kW));
+        sig::triang(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        CHECK(sig::kaiser(6.0, MutArrayRef<f64>(w64, kW)).is_ok());
+        CHECK(sig::kaiser(6.0, MutArrayRef<f32>(w32, kW)).is_ok());
+        cmp_win();
+        CHECK(sig::tukeywin(0.4, MutArrayRef<f64>(w64, kW)).is_ok());
+        CHECK(sig::tukeywin(0.4, MutArrayRef<f32>(w32, kW)).is_ok());
+        cmp_win();
+        sig::flattopwin(MutArrayRef<f64>(w64, kW));
+        sig::flattopwin(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::parzenwin(MutArrayRef<f64>(w64, kW));
+        sig::parzenwin(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::nuttallwin(MutArrayRef<f64>(w64, kW));
+        sig::nuttallwin(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::blackmanharris(MutArrayRef<f64>(w64, kW));
+        sig::blackmanharris(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::bohmanwin(MutArrayRef<f64>(w64, kW));
+        sig::bohmanwin(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        sig::barthannwin(MutArrayRef<f64>(w64, kW));
+        sig::barthannwin(MutArrayRef<f32>(w32, kW));
+        cmp_win();
+        CHECK(sig::gausswin(2.5, MutArrayRef<f64>(w64, kW)).is_ok());
+        CHECK(sig::gausswin(2.5, MutArrayRef<f32>(w32, kW)).is_ok());
+        cmp_win();
+    }
+
+    // 2. conv_1d, conv_1d_auto (FFT path), and fftfilt for f32, c64, c32
+    {
+        const usize kA = 160;
+        const usize kB = 96;
+        const usize kOut = kA + kB - 1;
+        Array<f32> a32(kA, 0.0f), b32(kB, 0.0f), c_dir32(kOut, 0.0f), c_auto32(kOut, 0.0f);
+        Array<c64> ac64(kA, c64{}), bc64(kB, c64{}), cc_dir64(kOut, c64{}), cc_auto64(kOut, c64{});
+        Array<c32> ac32(kA, c32{}), bc32(kB, c32{}), cc_dir32(kOut, c32{}), cc_auto32(kOut, c32{});
+        for (usize i = 0; i < kA; ++i) {
+            a32[i] = as<f32>(keel::sin(0.17 * as<f64>(i)));
+            ac64[i] = c64(keel::cos(0.11 * as<f64>(i)), keel::sin(0.23 * as<f64>(i)));
+            ac32[i] = c32(as<f32>(ac64[i].re), as<f32>(ac64[i].im));
+        }
+        for (usize i = 0; i < kB; ++i) {
+            b32[i] = as<f32>(keel::cos(0.31 * as<f64>(i)) / as<f64>(i + 2));
+            bc64[i] = c64(0.4 / as<f64>(i + 1), -0.3 * keel::cos(0.19 * as<f64>(i)));
+            bc32[i] = c32(as<f32>(bc64[i].re), as<f32>(bc64[i].im));
+        }
+        CHECK(sig::conv_1d(a32.as_ref(), b32.as_ref(), c_dir32.as_mut_ref()).is_ok());
+        CHECK(sig::conv_1d_auto(a32.as_ref(), b32.as_ref(), c_auto32.as_mut_ref()).is_ok());
+        CHECK(sig::conv_1d(ac64.as_ref(), bc64.as_ref(), cc_dir64.as_mut_ref()).is_ok());
+        CHECK(sig::conv_1d_auto(ac64.as_ref(), bc64.as_ref(), cc_auto64.as_mut_ref()).is_ok());
+        CHECK(sig::conv_1d(ac32.as_ref(), bc32.as_ref(), cc_dir32.as_mut_ref()).is_ok());
+        CHECK(sig::conv_1d_auto(ac32.as_ref(), bc32.as_ref(), cc_auto32.as_mut_ref()).is_ok());
+        for (usize i = 0; i < kOut; ++i) {
+            CHECK_NEAR(as<f64>(c_auto32[i]), as<f64>(c_dir32[i]), 5e-5);
+            check_complex_near(cc_auto64[i], cc_dir64[i], 1e-11, __LINE__);
+            check_complex32_near(cc_auto32[i], cc_dir32[i], 5e-5, __LINE__);
+        }
+
+        // fftfilt f32 & c32
+        Array<f32> ff32(kA, 0.0f);
+        Array<c32> ffc32(kA, c32{});
+        CHECK(sig::fftfilt(b32.as_ref().slice(0, 31), a32.as_ref(), 0, ff32.as_mut_ref()).is_ok());
+        CHECK(sig::fftfilt(bc32.as_ref().slice(0, 31), ac32.as_ref(), 0, ffc32.as_mut_ref())
+                  .is_ok());
+        Array<f32> fir32(kA, 0.0f);
+        Array<c32> firc32(kA, c32{});
+        CHECK(sig::fir_filter(b32.as_ref().slice(0, 31), a32.as_ref(), fir32.as_mut_ref())
+                  .is_ok());
+        CHECK(sig::fir_filter(bc32.as_ref().slice(0, 31), ac32.as_ref(), firc32.as_mut_ref())
+                  .is_ok());
+        for (usize i = 0; i < kA; ++i) {
+            CHECK_NEAR(as<f64>(ff32[i]), as<f64>(fir32[i]), 5e-5);
+            check_complex32_near(ffc32[i], firc32[i], 5e-5, __LINE__);
+        }
+    }
+
+    // 3. Highway-vectorized upfirdn & resample (f32, c64, c32)
+    {
+        const usize lx = 128;
+        const usize lh = 75;
+        const usize p = 3;
+        const usize q = 2;
+        const usize lout = sig::upfirdn_length(lx, lh, p, q);
+        Array<f64> x64(lx, 0.0), h64(lh, 0.0), u64(lout, 0.0);
+        Array<f32> x32(lx, 0.0f), h32(lh, 0.0f), u32(lout, 0.0f);
+        Array<c64> xc64(lx, c64{}), hc64(lh, c64{}), uc64_r(lout, c64{}), uc64_c(lout, c64{});
+        Array<c32> xc32(lx, c32{}), hc32(lh, c32{}), uc32_r(lout, c32{}), uc32_c(lout, c32{});
+
+        for (usize i = 0; i < lx; ++i) {
+            x64[i] = keel::sin(0.14 * as<f64>(i));
+            x32[i] = as<f32>(x64[i]);
+            xc64[i] = c64(x64[i], keel::cos(0.09 * as<f64>(i)));
+            xc32[i] = c32(as<f32>(xc64[i].re), as<f32>(xc64[i].im));
+        }
+        for (usize i = 0; i < lh; ++i) {
+            h64[i] = keel::cos(0.21 * as<f64>(i)) / as<f64>(i + 3);
+            h32[i] = as<f32>(h64[i]);
+            hc64[i] = c64(h64[i], -0.5 * h64[i]);
+            hc32[i] = c32(as<f32>(hc64[i].re), as<f32>(hc64[i].im));
+        }
+
+        CHECK(sig::upfirdn(x64.as_ref(), h64.as_ref(), p, q, u64.as_mut_ref()).is_ok());
+        CHECK(sig::upfirdn(x32.as_ref(), h32.as_ref(), p, q, u32.as_mut_ref()).is_ok());
+        CHECK(sig::upfirdn(xc64.as_ref(), h64.as_ref(), p, q, uc64_r.as_mut_ref()).is_ok());
+        CHECK(sig::upfirdn(xc64.as_ref(), hc64.as_ref(), p, q, uc64_c.as_mut_ref()).is_ok());
+        CHECK(sig::upfirdn(xc32.as_ref(), h32.as_ref(), p, q, uc32_r.as_mut_ref()).is_ok());
+        CHECK(sig::upfirdn(xc32.as_ref(), hc32.as_ref(), p, q, uc32_c.as_mut_ref()).is_ok());
+
+        for (usize i = 0; i < lout; ++i) {
+            CHECK_NEAR(as<f64>(u32[i]), u64[i], 2e-5);
+            CHECK_NEAR(uc64_r[i].re, u64[i], 1e-12);
+            check_complex32_near(uc32_r[i], c32(as<f32>(uc64_r[i].re), as<f32>(uc64_r[i].im)),
+                                 3e-5, __LINE__);
+            check_complex32_near(uc32_c[i], c32(as<f32>(uc64_c[i].re), as<f32>(uc64_c[i].im)),
+                                 3e-5, __LINE__);
+        }
+
+        auto rs64 = sig::resample_with_filter(x64.as_ref(), 3, 4);
+        auto rs32 = sig::resample_with_filter(x32.as_ref(), 3, 4);
+        auto r32_only = sig::resample(x32.as_ref(), 3, 4);
+        auto rc64 = sig::resample(xc64.as_ref(), 3, 4);
+        auto rc32 = sig::resample(xc32.as_ref(), 3, 4);
+        CHECK(rs64.is_ok() && rs32.is_ok() && r32_only.is_ok() && rc64.is_ok() && rc32.is_ok());
+        CHECK(rs32.value().y.size() == rs64.value().y.size());
+        for (usize i = 0; i < rs64.value().y.size(); ++i) {
+            CHECK_NEAR(as<f64>(rs32.value().y[i]), rs64.value().y[i], 5e-5);
+            CHECK_NEAR(as<f64>(r32_only.value()[i]), rs64.value().y[i], 5e-5);
+            CHECK_NEAR(rc64.value()[i].re, rs64.value().y[i], 1e-12);
+            check_complex32_near(
+                rc32.value()[i], c32(as<f32>(rc64.value()[i].re), as<f32>(rc64.value()[i].im)),
+                5e-5, __LINE__);
+        }
+    }
+
+    // 4. dct / idct (f32 Types 1..4), hilbert (f32), stft / istft (f32 & c32)
+    {
+        const usize kD = 24;
+        Array<f64> xd64(kD, 0.0), d64(kD, 0.0);
+        Array<f32> xd32(kD, 0.0f), d32(kD, 0.0f), id32(kD, 0.0f);
+        for (usize i = 0; i < kD; ++i) {
+            xd64[i] = keel::cos(0.22 * as<f64>(i)) - 0.3 * keel::sin(0.7 * as<f64>(i));
+            xd32[i] = as<f32>(xd64[i]);
+        }
+        const sig::DctType types[4] = {sig::DctType::Type1, sig::DctType::Type2,
+                                       sig::DctType::Type3, sig::DctType::Type4};
+        for (usize ti = 0; ti < 4; ++ti) {
+            CHECK(sig::dct(xd64.as_ref(), types[ti], d64.as_mut_ref()).is_ok());
+            CHECK(sig::dct(xd32.as_ref(), types[ti], d32.as_mut_ref()).is_ok());
+            CHECK(sig::idct(d32.as_ref(), types[ti], id32.as_mut_ref()).is_ok());
+            for (usize i = 0; i < kD; ++i) {
+                CHECK_NEAR(as<f64>(d32[i]), d64[i], 2e-5);
+                CHECK_NEAR(as<f64>(id32[i]), as<f64>(xd32[i]), 2e-5);
+            }
+        }
+
+        // hilbert f32
+        Array<c64> h64(kD, c64{});
+        Array<c32> h32(kD, c32{});
+        CHECK(sig::hilbert(xd64.as_ref(), h64.as_mut_ref()).is_ok());
+        CHECK(sig::hilbert(xd32.as_ref(), h32.as_mut_ref()).is_ok());
+        for (usize i = 0; i < kD; ++i) {
+            check_complex32_near(h32[i], c32(as<f32>(h64[i].re), as<f32>(h64[i].im)), 2e-5,
+                                 __LINE__);
+        }
+
+        // stft / istft f32 & c32
+        const usize kM = 32;
+        const usize kOv = 16;
+        const usize kNfft = 32;
+        const usize kFrames = 7;
+        const usize kSigLen = (kFrames - 1) * (kM - kOv) + kM;
+        Array<f32> win32(kM, 0.0f), xs32(kSigLen, 0.0f), xr32(kSigLen, 0.0f);
+        Array<c32> xsc32(kSigLen, c32{});
+        sig::hann(win32.as_mut_ref());
+        // Make periodic Hann (or positive Hamming) so interior + edges reconstruct everywhere:
+        sig::hamming(win32.as_mut_ref());
+        for (usize i = 0; i < kSigLen; ++i) {
+            xs32[i] = as<f32>(keel::sin(0.19 * as<f64>(i)) + 0.4 * keel::cos(0.51 * as<f64>(i)));
+            xsc32[i] = c32(xs32[i], 0.5f * xs32[i]);
+        }
+        Array<c32> s_one((kNfft / 2 + 1) * kFrames, c32{});
+        MutMatRef<c32> s_one_mat(s_one.as_mut_ref(), kNfft / 2 + 1, kFrames);
+        CHECK(sig::stft(xs32.as_ref(), win32.as_ref(), kOv, kNfft, sig::StftRange::OneSided,
+                        s_one_mat)
+                  .is_ok());
+        CHECK(sig::istft(MatRef<c32>(s_one.as_ref(), kNfft / 2 + 1, kFrames), win32.as_ref(), kOv,
+                         kNfft, sig::StftRange::OneSided, xr32.as_mut_ref())
+                  .is_ok());
+        for (usize i = 0; i < kSigLen; ++i) {
+            CHECK_NEAR(as<f64>(xr32[i]), as<f64>(xs32[i]), 2e-5);
+        }
+
+        Array<c32> s_cen(kNfft * kFrames, c32{});
+        MutMatRef<c32> s_cen_mat(s_cen.as_mut_ref(), kNfft, kFrames);
+        CHECK(sig::stft(xsc32.as_ref(), win32.as_ref(), kOv, kNfft, sig::StftRange::Centered,
+                        s_cen_mat)
+                  .is_ok());
+    }
+}
+
+void test_phase2_streaming_dsp() {
+    CountingAllocator ca;
+
+    // 1. FirStream (<f32,f32>, <f64,f64>, <c32,c32>, <c64,c64>, <c32,f32>, <c64,f64>)
+    {
+        const usize kN = 413;
+        Array<f64> b64(35, 0.0), x64(kN, 0.0), ref64(kN, 0.0), out64(kN, 0.0);
+        Array<f32> b32(35, 0.0f), x32(kN, 0.0f), ref32(kN, 0.0f), out32(kN, 0.0f);
+        Array<c64> bc64(21, c64{}), xc64(kN, c64{}), refc64(kN, c64{}), outc64(kN, c64{}),
+            refm64(kN, c64{}), outm64(kN, c64{});
+        Array<c32> bc32(21, c32{}), xc32(kN, c32{}), refc32(kN, c32{}), outc32(kN, c32{}),
+            refm32(kN, c32{}), outm32(kN, c32{});
+
+        for (usize k = 0; k < 35; ++k) {
+            b64[k] = keel::cos(0.23 * as<f64>(k)) / as<f64>(k + 2);
+            b32[k] = as<f32>(b64[k]);
+        }
+        for (usize k = 0; k < 21; ++k) {
+            bc64[k] = c64(0.3 / as<f64>(k + 1), -0.2 * keel::sin(0.5 * as<f64>(k)));
+            bc32[k] = c32(as<f32>(bc64[k].re), as<f32>(bc64[k].im));
+        }
+        for (usize i = 0; i < kN; ++i) {
+            x64[i] = keel::sin(0.13 * as<f64>(i)) - 0.25 * keel::cos(0.71 * as<f64>(i));
+            x32[i] = as<f32>(x64[i]);
+            xc64[i] = c64(x64[i], keel::cos(0.19 * as<f64>(i)));
+            xc32[i] = c32(as<f32>(xc64[i].re), as<f32>(xc64[i].im));
+        }
+
+        CHECK(sig::fir_filter(b64.as_ref(), x64.as_ref(), ref64.as_mut_ref()).is_ok());
+        CHECK(sig::fir_filter(b32.as_ref(), x32.as_ref(), ref32.as_mut_ref()).is_ok());
+        CHECK(sig::fir_filter(bc64.as_ref(), xc64.as_ref(), refc64.as_mut_ref()).is_ok());
+        CHECK(sig::fir_filter(bc32.as_ref(), xc32.as_ref(), refc32.as_mut_ref()).is_ok());
+        CHECK(sig::fir_filter(b64.as_ref(), xc64.as_ref(), refm64.as_mut_ref()).is_ok());
+        CHECK(sig::fir_filter(b32.as_ref(), xc32.as_ref(), refm32.as_mut_ref()).is_ok());
+
+        auto fs64 = sig::FirStream<f64, f64>::create(b64.as_ref(), &ca.alloc);
+        auto fs32 = sig::FirStream<f32, f32>::create(b32.as_ref(), &ca.alloc);
+        auto fsc64 = sig::FirStream<c64, c64>::create(bc64.as_ref(), &ca.alloc);
+        auto fsc32 = sig::FirStream<c32, c32>::create(bc32.as_ref(), &ca.alloc);
+        auto fsm64 = sig::FirStream<c64, f64>::create(b64.as_ref(), &ca.alloc);
+        auto fsm32 = sig::FirStream<c32, f32>::create(b32.as_ref(), &ca.alloc);
+        CHECK(fs64.is_ok() && fs32.is_ok() && fsc64.is_ok() && fsc32.is_ok() && fsm64.is_ok() &&
+              fsm32.is_ok());
+
+        ca.reset_counts();
+        const usize chunks[5] = {1, 7, 19, 64, 150};
+        usize pos = 0;
+        usize ci = 0;
+        while (pos < kN) {
+            const usize cs = chunks[ci % 5];
+            ++ci;
+            const usize rem = (kN - pos < cs) ? (kN - pos) : cs;
+            CHECK(fs64.value()
+                      .process(x64.as_ref().slice(pos, rem), out64.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(fs32.value()
+                      .process(x32.as_ref().slice(pos, rem), out32.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(fsc64.value()
+                      .process(xc64.as_ref().slice(pos, rem),
+                               outc64.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(fsc32.value()
+                      .process(xc32.as_ref().slice(pos, rem),
+                               outc32.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(fsm64.value()
+                      .process(xc64.as_ref().slice(pos, rem),
+                               outm64.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(fsm32.value()
+                      .process(xc32.as_ref().slice(pos, rem),
+                               outm32.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            pos += rem;
+        }
+        CHECK(ca.heap_ops() == 0);
+
+        for (usize i = 0; i < kN; ++i) {
+            CHECK_NEAR(out64[i], ref64[i], 1e-12);
+            CHECK_NEAR(as<f64>(out32[i]), as<f64>(ref32[i]), 1e-5);
+            check_complex_near(outc64[i], refc64[i], 1e-12, __LINE__);
+            check_complex32_near(outc32[i], refc32[i], 1e-5, __LINE__);
+            check_complex_near(outm64[i], refm64[i], 1e-12, __LINE__);
+            check_complex32_near(outm32[i], refm32[i], 1e-5, __LINE__);
+        }
+
+        // reset() + process_sample
+        fs64.value().reset();
+        for (usize i = 0; i < 40; ++i) {
+            CHECK_NEAR(fs64.value().process_sample(x64[i]), ref64[i], 1e-12);
+        }
+        CHECK(ca.heap_ops() == 0);
+    }
+
+    // 2. SosStream (f64 & f32: 1-ch process, 3-ch planar & interleaved, move semantics, reset)
+    {
+        const f64 wn[1] = {0.2};
+        auto sos_res = sig::butter_sos(8, wn, sig::FilterType::Lowpass);
+        CHECK(sos_res.is_ok());
+        auto sos32_res = sos_res.value().to_f32();
+        CHECK(sos32_res.is_ok());
+
+        const usize kN = 1400;
+        Array<f64> ch0(kN, 0.0), ch1(kN, 0.0), ch2(kN, 0.0);
+        Array<f64> ref0(kN, 0.0), ref1(kN, 0.0), ref2(kN, 0.0);
+        for (usize i = 0; i < kN; ++i) {
+            ch0[i] = keel::sin(0.06 * as<f64>(i));
+            ch1[i] = keel::cos(0.15 * as<f64>(i)) - 0.3 * keel::sin(1.4 * as<f64>(i));
+            ch2[i] = 0.5 * keel::sin(0.25 * as<f64>(i)) + 0.5 * keel::cos(2.1 * as<f64>(i));
+        }
+        CHECK(sig::sosfilt(sos_res.value(), ch0.as_ref(), ref0.as_mut_ref()).is_ok());
+        CHECK(sig::sosfilt(sos_res.value(), ch1.as_ref(), ref1.as_mut_ref()).is_ok());
+        CHECK(sig::sosfilt(sos_res.value(), ch2.as_ref(), ref2.as_mut_ref()).is_ok());
+
+        auto ss1 = sig::SosStream<f64>::create(sos_res.value(), 1, &ca.alloc);
+        auto ss_pl = sig::SosStream<f64>::create(sos_res.value(), 3, &ca.alloc);
+        auto ss_il = sig::SosStream<f64>::create(sos_res.value(), 3, &ca.alloc);
+        auto ss32 = sig::SosStream<f32>::create(sos32_res.value(), 1, &ca.alloc);
+        CHECK(ss1.is_ok() && ss_pl.is_ok() && ss_il.is_ok() && ss32.is_ok());
+
+        // Move construction check
+        sig::SosStream<f64> ss1_moved(keel::move(ss1.value()));
+        CHECK(!ss1_moved.empty() && ss1_moved.channels() == 1 && ss1_moved.num_sections() == 4);
+
+        Array<f64> out_1ch(kN, 0.0), out_p0(kN, 0.0), out_p1(kN, 0.0), out_p2(kN, 0.0);
+        Array<f64> in_inter(kN * 3, 0.0), out_inter(kN * 3, 0.0);
+        Array<f32> in32(kN, 0.0f), out32(kN, 0.0f);
+        for (usize i = 0; i < kN; ++i) {
+            in_inter[i * 3 + 0] = ch0[i];
+            in_inter[i * 3 + 1] = ch1[i];
+            in_inter[i * 3 + 2] = ch2[i];
+            in32[i] = as<f32>(ch0[i]);
+        }
+
+        ca.reset_counts();
+        usize pos = 0;
+        const usize chunks[4] = {1, 13, 64, 513};
+        usize ci = 0;
+        while (pos < kN) {
+            const usize cs = chunks[ci % 4];
+            ++ci;
+            const usize rem = (kN - pos < cs) ? (kN - pos) : cs;
+            CHECK(ss1_moved
+                      .process(ch0.as_ref().slice(pos, rem),
+                               out_1ch.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(ss32.value()
+                      .process(in32.as_ref().slice(pos, rem),
+                               out32.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+
+            const ArrayRef<f64> in_planes[3] = {ch0.as_ref().slice(pos, rem),
+                                                ch1.as_ref().slice(pos, rem),
+                                                ch2.as_ref().slice(pos, rem)};
+            MutArrayRef<f64> out_planes[3] = {out_p0.as_mut_ref().slice(pos, rem),
+                                              out_p1.as_mut_ref().slice(pos, rem),
+                                              out_p2.as_mut_ref().slice(pos, rem)};
+            CHECK(ss_pl.value().process_planar(in_planes, out_planes).is_ok());
+
+            CHECK(ss_il.value()
+                      .process_interleaved(in_inter.as_ref().slice(pos * 3, rem * 3),
+                                           out_inter.as_mut_ref().slice(pos * 3, rem * 3))
+                      .is_ok());
+            pos += rem;
+        }
+        CHECK(ca.heap_ops() == 0);
+
+        for (usize i = 0; i < kN; ++i) {
+            CHECK_NEAR(out_1ch[i], ref0[i], 1e-12);
+            CHECK_NEAR(as<f64>(out32[i]), ref0[i], 2e-4);
+            CHECK_NEAR(out_p0[i], ref0[i], 1e-12);
+            CHECK_NEAR(out_p1[i], ref1[i], 1e-12);
+            CHECK_NEAR(out_p2[i], ref2[i], 1e-12);
+            CHECK_NEAR(out_inter[i * 3 + 0], ref0[i], 1e-12);
+            CHECK_NEAR(out_inter[i * 3 + 1], ref1[i], 1e-12);
+            CHECK_NEAR(out_inter[i * 3 + 2], ref2[i], 1e-12);
+        }
+
+        ss1_moved.reset();
+        Array<f64> again(32, 0.0);
+        CHECK(ss1_moved.process(ch0.as_ref().slice(0, 32), again.as_mut_ref()).is_ok());
+        for (usize i = 0; i < 32; ++i) CHECK_NEAR(again[i], ref0[i], 1e-12);
+        CHECK(ca.heap_ops() == 0);
+    }
+
+    // 3. ResamplerStream (f32, f64, c32, c64; all quality presets, push == pull, skip_output)
+    {
+        const sig::ResampleQuality quals[5] = {
+            sig::ResampleQuality::Draft, sig::ResampleQuality::Low, sig::ResampleQuality::Normal,
+            sig::ResampleQuality::High, sig::ResampleQuality::Ultra};
+        for (usize qi = 0; qi < 5; ++qi) {
+            auto rq = sig::ResamplerStream<f64>::create(quals[qi], 3, 2, 1.0, 0.5, &ca.alloc);
+            CHECK(rq.is_ok());
+        }
+
+        const usize kInLen = 640;
+        Array<f64> xin(kInLen, 0.0);
+        Array<f32> xin32(kInLen, 0.0f);
+        Array<c64> xinc64(kInLen, c64{});
+        Array<c32> xinc32(kInLen, c32{});
+        for (usize i = 0; i < kInLen; ++i) {
+            // Bandlimited two-tone test signal well inside Nyquist
+            xin[i] = keel::sin(keel::kTau * 1000.0 * as<f64>(i) / 48000.0) +
+                     0.5 * keel::cos(keel::kTau * 3500.0 * as<f64>(i) / 48000.0);
+            xin32[i] = as<f32>(xin[i]);
+            xinc64[i] = c64(xin[i], keel::cos(keel::kTau * 1000.0 * as<f64>(i) / 48000.0));
+            xinc32[i] = c32(as<f32>(xinc64[i].re), as<f32>(xinc64[i].im));
+        }
+
+        auto rs_shot =
+            sig::ResamplerStream<f64>::create(sig::ResampleQuality::High, 3, 2, 1.0, 0.5, &ca.alloc);
+        auto rs_push =
+            sig::ResamplerStream<f64>::create(sig::ResampleQuality::High, 3, 2, 1.0, 0.5, &ca.alloc);
+        auto rs_pull =
+            sig::ResamplerStream<f64>::create(sig::ResampleQuality::High, 3, 2, 1.0, 0.5, &ca.alloc);
+        auto rs32 =
+            sig::ResamplerStream<f32>::create(sig::ResampleQuality::High, 3, 2, 1.0, 0.5, &ca.alloc);
+        auto rsc64 = sig::ResamplerStream<c64>::create_custom(16, 3, 2, 8.6, 1.0, 0.5, &ca.alloc);
+        auto rsc32 = sig::ResamplerStream<c32>::create_custom(16, 3, 2, 8.6, 1.0, 0.5, &ca.alloc);
+        CHECK(rs_shot.is_ok() && rs_push.is_ok() && rs_pull.is_ok() && rs32.is_ok() &&
+              rsc64.is_ok() && rsc32.is_ok());
+
+        const usize total_out = rs_shot.value().output_size_for_input(kInLen);
+        CHECK(total_out > 0);
+        Array<f64> y_shot(total_out, 0.0), y_push(total_out, 0.0), y_pull(total_out, 0.0);
+        Array<f32> y32(total_out, 0.0f);
+        Array<c64> yc64(rsc64.value().output_size_for_input(kInLen), c64{});
+        Array<c32> yc32(rsc32.value().output_size_for_input(kInLen), c32{});
+
+        ca.reset_counts();
+        auto n_shot = rs_shot.value().process_push(xin.as_ref(), y_shot.as_mut_ref());
+        CHECK(n_shot.is_ok() && n_shot.value() == total_out);
+
+        // Arbitrary push chunks
+        usize in_pos = 0;
+        usize out_pos = 0;
+        const usize push_chunks[5] = {1, 5, 19, 64, 137};
+        usize pci = 0;
+        while (in_pos < kInLen) {
+            const usize cs = push_chunks[pci % 5];
+            ++pci;
+            const usize rem = (kInLen - in_pos < cs) ? (kInLen - in_pos) : cs;
+            const usize expected_n = rs_push.value().output_size_for_input(rem);
+            auto nw = rs_push.value().process_push(xin.as_ref().slice(in_pos, rem),
+                                                   y_push.as_mut_ref().slice(out_pos, expected_n));
+            CHECK(nw.is_ok() && nw.value() == expected_n);
+            auto nw32 = rs32.value().process_push(xin32.as_ref().slice(in_pos, rem),
+                                                  y32.as_mut_ref().slice(out_pos, expected_n));
+            CHECK(nw32.is_ok() && nw32.value() == expected_n);
+            in_pos += rem;
+            out_pos += expected_n;
+        }
+        CHECK(out_pos == total_out);
+
+        // Arbitrary pull chunks
+        usize pull_in = 0;
+        usize pull_out = 0;
+        const usize pull_chunks[4] = {1, 11, 48, 129};
+        usize plci = 0;
+        while (pull_out < total_out) {
+            const usize ocs = pull_chunks[plci % 4];
+            ++plci;
+            const usize orem = (total_out - pull_out < ocs) ? (total_out - pull_out) : ocs;
+            const usize req_in = rs_pull.value().input_size_for_output(orem);
+            CHECK(pull_in + req_in <= kInLen);
+            auto cons = rs_pull.value().process_pull(xin.as_ref().slice(pull_in, req_in),
+                                                     y_pull.as_mut_ref().slice(pull_out, orem));
+            CHECK(cons.is_ok() && cons.value() == req_in);
+            pull_in += req_in;
+            pull_out += orem;
+        }
+
+        auto n_c64 = rsc64.value().process_push(xinc64.as_ref(), yc64.as_mut_ref());
+        auto n_c32 = rsc32.value().process_push(xinc32.as_ref(), yc32.as_mut_ref());
+        CHECK(n_c64.is_ok() && n_c32.is_ok());
+        CHECK(ca.heap_ops() == 0);
+
+        for (usize i = 0; i < total_out; ++i) {
+            CHECK_NEAR(y_push[i], y_shot[i], 1e-13);
+            CHECK_NEAR(y_pull[i], y_shot[i], 1e-13);
+            CHECK_NEAR(as<f64>(y32[i]), y_shot[i], 5e-5);
+        }
+        for (usize i = 0; i < yc64.size(); ++i) {
+            check_complex32_near(yc32[i], c32(as<f32>(yc64[i].re), as<f32>(yc64[i].im)), 5e-5,
+                                 __LINE__);
+        }
+
+        // Verify resampled 72 kHz signal accuracy after group delay compensation via skip_output
+        rs_shot.value().reset();
+        const usize d_out = rs_shot.value().delay_samples();
+        const f64 frac_delay = rs_shot.value().fractional_delay();
+        CHECK(frac_delay > 0.0);
+        const f64 frac_rem = as<f64>(d_out) - frac_delay;
+        const usize consumed_skip = rs_shot.value().skip_output(d_out, xin.as_ref());
+        const usize rem_out = rs_shot.value().output_size_for_input(kInLen - consumed_skip);
+        Array<f64> y_aligned(rem_out, 0.0);
+        auto na = rs_shot.value().process_push(xin.as_ref().slice(consumed_skip),
+                                               y_aligned.as_mut_ref());
+        CHECK(na.is_ok());
+        for (usize m = 40; m + 40 < na.value(); ++m) {
+            const f64 t_sec = (as<f64>(m) + frac_rem) / 72000.0;
+            const f64 expected = keel::sin(keel::kTau * 1000.0 * t_sec) +
+                                 0.5 * keel::cos(keel::kTau * 3500.0 * t_sec);
+            CHECK_NEAR(y_aligned[m], expected, 2e-3);
+        }
+    }
+
+    // 4. FftConvolver (f32 & f64: zero-latency multi-partition causal match vs fir_filter)
+    {
+        const usize kIrLen = 420;
+        const usize kN = 1350;
+        Array<f64> ir64(kIrLen, 0.0), x64(kN, 0.0), ref64(kN, 0.0), out64(kN, 0.0);
+        Array<f32> ir32(kIrLen, 0.0f), x32(kN, 0.0f), ref32(kN, 0.0f), out32(kN, 0.0f);
+        for (usize k = 0; k < kIrLen; ++k) {
+            ir64[k] = keel::exp(-0.01 * as<f64>(k)) * keel::cos(0.37 * as<f64>(k));
+            ir32[k] = as<f32>(ir64[k]);
+        }
+        for (usize i = 0; i < kN; ++i) {
+            x64[i] = keel::sin(0.09 * as<f64>(i)) + 0.4 * keel::cos(0.63 * as<f64>(i));
+            x32[i] = as<f32>(x64[i]);
+        }
+        CHECK(sig::fir_filter(ir64.as_ref(), x64.as_ref(), ref64.as_mut_ref()).is_ok());
+        CHECK(sig::fir_filter(ir32.as_ref(), x32.as_ref(), ref32.as_mut_ref()).is_ok());
+
+        auto fc64 = sig::FftConvolver<f64>::create(ir64.as_ref(), 64, &ca.alloc);
+        auto fc32 = sig::FftConvolver<f32>::create(ir32.as_ref(), 64, &ca.alloc);
+        CHECK(fc64.is_ok() && fc32.is_ok());
+        CHECK(fc64.value().block_size() == 64 && fc64.value().num_partitions() == 7);
+
+        ca.reset_counts();
+        usize pos = 0;
+        const usize chunks[6] = {1, 7, 19, 64, 100, 257};
+        usize ci = 0;
+        while (pos < kN) {
+            const usize cs = chunks[ci % 6];
+            ++ci;
+            const usize rem = (kN - pos < cs) ? (kN - pos) : cs;
+            CHECK(fc64.value()
+                      .process(x64.as_ref().slice(pos, rem), out64.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            CHECK(fc32.value()
+                      .process(x32.as_ref().slice(pos, rem), out32.as_mut_ref().slice(pos, rem))
+                      .is_ok());
+            pos += rem;
+        }
+        CHECK(ca.heap_ops() == 0);
+
+        for (usize i = 0; i < kN; ++i) {
+            CHECK_NEAR(out64[i], ref64[i], 1e-11);
+            CHECK_NEAR(as<f64>(out32[i]), as<f64>(ref32[i]), 2e-4);
+        }
+
+        // In-place & reset() check
+        fc64.value().reset();
+        Array<f64> ip(200, 0.0);
+        for (usize i = 0; i < 200; ++i) ip[i] = x64[i];
+        CHECK(fc64.value().process(ip.as_ref(), ip.as_mut_ref()).is_ok());
+        for (usize i = 0; i < 200; ++i) CHECK_NEAR(ip[i], ref64[i], 1e-11);
+        CHECK(ca.heap_ops() == 0);
+    }
+
+    // 5. DelayLine, FracDelayLine (Linear & CubicLagrange), MovingSum & MovingRms
+    {
+        auto dl = sig::DelayLine<f64>::create(32, 5, &ca.alloc);
+        auto dlc = sig::DelayLine<c32>::create(16, 3, &ca.alloc);
+        CHECK(dl.is_ok() && dlc.is_ok());
+
+        const usize kN = 80;
+        Array<f64> xin(kN, 0.0), yout(kN, 0.0);
+        for (usize i = 0; i < kN; ++i) xin[i] = as<f64>(i + 1);
+
+        ca.reset_counts();
+        CHECK(dl.value().process(xin.as_ref(), yout.as_mut_ref()).is_ok());
+        for (usize i = 0; i < kN; ++i) {
+            const f64 exp_v = (i < 5) ? 0.0 : xin[i - 5];
+            CHECK_NEAR(yout[i], exp_v, 1e-15);
+        }
+        CHECK_NEAR(dl.value().tap(0), xin[kN - 1], 1e-15);
+        CHECK_NEAR(dl.value().tap(1), xin[kN - 2], 1e-15);
+
+        // FracDelayLine: CubicLagrange reproduces a degree-3 polynomial P(n) -> P(n - d) exactly!
+        const f64 d_frac = 4.37;
+        auto fdl = sig::FracDelayLine<f64>::create(32, d_frac, sig::FracDelayInterp::CubicLagrange,
+                                                   &ca.alloc);
+        auto fdl32 = sig::FracDelayLine<f32>::create(
+            32, as<f32>(d_frac), sig::FracDelayInterp::Linear, &ca.alloc);
+        CHECK(fdl.is_ok() && fdl32.is_ok());
+
+        ca.reset_counts();
+        auto poly3 = [](f64 t) noexcept {
+            return 0.001 * t * t * t - 0.03 * t * t + 0.5 * t + 1.25;
+        };
+        for (usize n = 0; n < 40; ++n) {
+            const f64 x = poly3(as<f64>(n));
+            const f64 y = fdl.value().process_sample(x);
+            if (n >= 10) {
+                CHECK_NEAR(y, poly3(as<f64>(n) - d_frac), 1e-12);
+            }
+        }
+        Array<f32> lin_in(30, 0.0f), d_mod(30, 2.25f), lin_out(30, 0.0f);
+        for (usize n = 0; n < 30; ++n) lin_in[n] = as<f32>(2.0 * as<f64>(n) + 3.0);
+        CHECK(fdl32.value()
+                  .process_modulated(lin_in.as_ref(), d_mod.as_ref(), lin_out.as_mut_ref())
+                  .is_ok());
+        for (usize n = 6; n < 30; ++n) {
+            CHECK_NEAR(as<f64>(lin_out[n]), 2.0 * (as<f64>(n) - 2.25) + 3.0, 1e-5);
+        }
+        CHECK(ca.heap_ops() == 0);
+
+        // MovingSum & MovingRms: exact sliding window + drift-free recovery after huge spike
+        const usize kW = 29;
+        auto ms = sig::MovingSum<f64>::create(kW, &ca.alloc);
+        auto mrms = sig::MovingRms<f64>::create(kW, &ca.alloc);
+        auto ms32 = sig::MovingSum<f32>::create(kW, &ca.alloc);
+        auto mrms32 = sig::MovingRms<f32>::create(kW, &ca.alloc);
+        CHECK(ms.is_ok() && mrms.is_ok() && ms32.is_ok() && mrms32.is_ok());
+
+        ca.reset_counts();
+        const usize kM = 300;
+        Array<f64> xm(kM, 0.0), y_ms(kM, 0.0), y_rms(kM, 0.0);
+        Array<f32> xm32(kM, 0.0f), y_ms32(kM, 0.0f), y_rms32(kM, 0.0f);
+        for (usize i = 0; i < kM; ++i) {
+            xm[i] = (i == 50) ? 1.0e8 : ((i >= 180) ? 0.0 : keel::sin(0.21 * as<f64>(i)));
+            xm32[i] = as<f32>(xm[i]);
+        }
+        CHECK(ms.value().process(xm.as_ref(), y_ms.as_mut_ref()).is_ok());
+        CHECK(mrms.value().process(xm.as_ref(), y_rms.as_mut_ref()).is_ok());
+        CHECK(ms32.value().process(xm32.as_ref(), y_ms32.as_mut_ref()).is_ok());
+        CHECK(mrms32.value().process(xm32.as_ref(), y_rms32.as_mut_ref()).is_ok());
+        CHECK(ca.heap_ops() == 0);
+
+        for (usize n = 0; n < kM; ++n) {
+            f64 s = 0.0;
+            f64 sq = 0.0;
+            const usize start = (n + 1 >= kW) ? (n + 1 - kW) : 0;
+            for (usize k = start; k <= n; ++k) {
+                s += xm[k];
+                sq += xm[k] * xm[k];
+            }
+            CHECK_NEAR(y_ms[n], s, 1e-7);
+            CHECK_NEAR(y_rms[n], keel::sqrt(sq / as<f64>(kW)), 1e-7);
+        }
+        // After >= 2*W zeros following the 1e8 spike, shadow reset clears any FP cancellation residue!
+        CHECK_NEAR(y_ms[kM - 1], 0.0, 0.0);
+        CHECK_NEAR(y_rms[kM - 1], 0.0, 0.0);
+        CHECK_NEAR(as<f64>(y_ms32[kM - 1]), 0.0, 0.0);
+        CHECK_NEAR(as<f64>(y_rms32[kM - 1]), 0.0, 0.0);
+    }
+
+    // 6. Phasor, SinCosOscillator & Nonlinear Waveshapers (SIMD + scalar)
+    {
+        auto ph64 = sig::Phasor<f64>::create(1000.0, 48000.0, 0.25, &ca.alloc);
+        auto ph32 = sig::Phasor<f32>::create(1000.0f, 48000.0f, 0.25f, &ca.alloc);
+        CHECK(ph64.is_ok() && ph32.is_ok());
+
+        const usize kP = 259;
+        Array<f64> p_vec(kP, 0.0);
+        Array<f32> p_vec32(kP, 0.0f);
+        ca.reset_counts();
+        ph64.value().process(p_vec.as_mut_ref());
+        ph32.value().process(p_vec32.as_mut_ref());
+        ph64.value().reset(0.25);
+        for (usize i = 0; i < kP; ++i) {
+            const f64 s = ph64.value().next();
+            CHECK(p_vec[i] >= 0.0 && p_vec[i] < 1.0);
+            CHECK_NEAR(p_vec[i], s, 1e-13);
+            CHECK_NEAR(as<f64>(p_vec32[i]), s, 1e-5);
+        }
+
+        // SinCosOscillator: accuracy, chunk continuity, and 50k-sample unit-circle stability
+        const f64 f_osc = 1234.5;
+        const f64 fs_osc = 48000.0;
+        const f64 phi0 = 0.37;
+        auto osc_sc = sig::SinCosOscillator<f64>::create(f_osc, fs_osc, phi0, &ca.alloc);
+        auto osc_cis = sig::SinCosOscillator<f64>::create(f_osc, fs_osc, phi0, &ca.alloc);
+        auto osc32 = sig::SinCosOscillator<f32>::create(as<f32>(f_osc), as<f32>(fs_osc),
+                                                        as<f32>(phi0), &ca.alloc);
+        CHECK(osc_sc.is_ok() && osc_cis.is_ok() && osc32.is_ok());
+
+        const usize kO = 333;
+        Array<f64> s_out(kO, 0.0), c_out(kO, 0.0);
+        Array<c64> cis_out(kO, c64{});
+        Array<f32> s32_out(kO, 0.0f), c32_out(kO, 0.0f);
+        CHECK(osc_sc.value().process_sincos(s_out.as_mut_ref(), c_out.as_mut_ref()).is_ok());
+        osc_cis.value().process_cis(cis_out.as_mut_ref());
+        CHECK(osc32.value().process_sincos(s32_out.as_mut_ref(), c32_out.as_mut_ref()).is_ok());
+
+        for (usize i = 0; i < kO; ++i) {
+            const f64 ang = phi0 + keel::kTau * f_osc * as<f64>(i) / fs_osc;
+            CHECK_NEAR(s_out[i], keel::sin(ang), 1e-11);
+            CHECK_NEAR(c_out[i], keel::cos(ang), 1e-11);
+            CHECK_NEAR(cis_out[i].re, c_out[i], 1e-13);
+            CHECK_NEAR(cis_out[i].im, s_out[i], 1e-13);
+            CHECK_NEAR(as<f64>(s32_out[i]), s_out[i], 2e-5);
+            CHECK_NEAR(as<f64>(c32_out[i]), c_out[i], 2e-5);
+        }
+
+        // Long-run 50,000-sample amplitude stability
+        Array<f64> blk_s(1000, 0.0), blk_c(1000, 0.0);
+        for (usize b = 0; b < 50; ++b) {
+            CHECK(osc_sc.value().process_sincos(blk_s.as_mut_ref(), blk_c.as_mut_ref()).is_ok());
+        }
+        const f64 mag_sq = blk_s[999] * blk_s[999] + blk_c[999] * blk_c[999];
+        CHECK_NEAR(mag_sq, 1.0, 1e-12);
+        CHECK(ca.heap_ops() == 0);
+
+        // Nonlinear waveshapers (f64 & f32, SIMD slice vs scalar + clamping/Inf/NaN)
+        const usize kWs = 139;
+        Array<f64> wx64(kWs, 0.0), whc64(kWs, 0.0), wsc64(kWs, 0.0), wth64(kWs, 0.0),
+            wat64(kWs, 0.0), wcb64(kWs, 0.0);
+        Array<f32> wx32(kWs, 0.0f), whc32(kWs, 0.0f), wsc32(kWs, 0.0f), wth32(kWs, 0.0f),
+            wat32(kWs, 0.0f), wcb32(kWs, 0.0f);
+        for (usize i = 0; i < kWs; ++i) {
+            const f64 v = -6.0 + 12.0 * as<f64>(i) / as<f64>(kWs - 1);
+            wx64[i] = v;
+            wx32[i] = as<f32>(v);
+        }
+
+        CHECK(sig::waveshape_hard_clip(wx64.as_ref(), 0.8, whc64.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_soft_clip(wx64.as_ref(), wsc64.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_tanh(wx64.as_ref(), 1.7, wth64.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_atan(wx64.as_ref(), 2.3, wat64.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_cubic(wx64.as_ref(), wcb64.as_mut_ref()).is_ok());
+
+        CHECK(sig::waveshape_hard_clip(wx32.as_ref(), 0.8f, whc32.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_soft_clip(wx32.as_ref(), wsc32.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_tanh(wx32.as_ref(), 1.7f, wth32.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_atan(wx32.as_ref(), 2.3f, wat32.as_mut_ref()).is_ok());
+        CHECK(sig::waveshape_cubic(wx32.as_ref(), wcb32.as_mut_ref()).is_ok());
+
+        for (usize i = 0; i < kWs; ++i) {
+            CHECK_NEAR(whc64[i], sig::waveshape_hard_clip(wx64[i], 0.8), 1e-14);
+            CHECK_NEAR(wsc64[i], sig::waveshape_soft_clip(wx64[i]), 1e-14);
+            CHECK_NEAR(wth64[i], sig::waveshape_tanh(wx64[i], 1.7), 1e-13);
+            CHECK_NEAR(wat64[i], sig::waveshape_atan(wx64[i], 2.3), 1e-13);
+            CHECK_NEAR(wcb64[i], sig::waveshape_cubic(wx64[i]), 1e-14);
+
+            CHECK_NEAR(as<f64>(whc32[i]), as<f64>(sig::waveshape_hard_clip(wx32[i], 0.8f)), 1e-6);
+            CHECK_NEAR(as<f64>(wsc32[i]), as<f64>(sig::waveshape_soft_clip(wx32[i])), 1e-6);
+            CHECK_NEAR(as<f64>(wth32[i]), as<f64>(sig::waveshape_tanh(wx32[i], 1.7f)), 1e-5);
+            CHECK_NEAR(as<f64>(wat32[i]), as<f64>(sig::waveshape_atan(wx32[i], 2.3f)), 1e-5);
+            CHECK_NEAR(as<f64>(wcb32[i]), as<f64>(sig::waveshape_cubic(wx32[i])), 1e-6);
+        }
+
+        CHECK_NEAR(sig::waveshape_cubic(5.0), 2.0 / 3.0, 1e-15);
+        CHECK_NEAR(sig::waveshape_cubic(-5.0), -2.0 / 3.0, 1e-15);
+        CHECK_NEAR(sig::waveshape_soft_clip(Limits<f64>::infinity()), 1.0, 1e-15);
+        CHECK_NEAR(sig::waveshape_soft_clip(-Limits<f64>::infinity()), -1.0, 1e-15);
+        CHECK(keel::is_nan(sig::waveshape_hard_clip(Limits<f64>::quiet_nan(), 1.0)));
+        CHECK(keel::is_nan(sig::waveshape_cubic(Limits<f64>::quiet_nan())));
+        CHECK(sig::waveshape_hard_clip(wx64.as_ref(), -1.0, whc64.as_mut_ref()).code ==
+              ErrorCode::InvalidArgument);
+
+        // High-order (32nd-order) batch sosfilt(SosResult) vs SosStream dynamic-range check:
+        const f64 wn32 = 0.125;
+        auto sos32 = *sig::butter_sos(32, ArrayRef<f64>(&wn32, 1), sig::FilterType::Lowpass);
+        auto str32 = *sig::SosStream<f64>::create(sos32);
+        Array<f64> hx(2048), hy_batch(2048), hy_str(2048);
+        for (usize i = 0; i < 2048; ++i) {
+            hx[i] = keel::sin(as<f64>(i) * 0.08) + 0.5 * keel::sin(as<f64>(i) * 1.4);
+        }
+        CHECK(sig::sosfilt(sos32, hx.as_ref(), hy_batch.as_mut_ref()).is_ok());
+        CHECK(str32.process(hx.as_ref(), hy_str.as_mut_ref()).is_ok());
+        for (usize i = 0; i < 2048; ++i) {
+            CHECK_NEAR(hy_batch[i], hy_str[i], 1e-13);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1351,6 +2830,12 @@ int main() {
     test_spectral_metrics_and_vibration();
     test_waveforms_and_pulse_roi();
     test_hardening_regressions();
+    test_phase1_simd_fir();
+    test_phase1_simd_biquad_and_sos();
+    test_phase1_direct_zpk_sos_and_bessel();
+    test_phase1_rbj_biquad_eq();
+    test_phase1_f32_c32_overloads();
+    test_phase2_streaming_dsp();
 
     if (g_failures == 0) {
         keel::println("ALL stem::signal TESTS PASSED");

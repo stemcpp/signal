@@ -1,4 +1,5 @@
 #include "stem/signal.h"
+#include "signal_internal.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
@@ -27,8 +28,77 @@ constexpr usize gcd_usize(usize a, usize b) noexcept {
     return a;
 }
 
-Error resample_impl(ArrayRef<f64> x, usize p, usize q, i32 n_order, f64 beta, Array<f64>& y_out,
-                    Array<f64>* b_out, Allocator* alloc) {
+template <typename SampleT, typename TapT>
+Error upfirdn_impl(ArrayRef<SampleT> x, ArrayRef<TapT> h, usize p, usize q,
+                   MutArrayRef<SampleT> out, Allocator* alloc) {
+    if (p == 0 || q == 0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize lx = x.size();
+    const usize lh = h.size();
+    if (lx == 0 || lh == 0) {
+        return Error::ok();
+    }
+    const usize out_len = upfirdn_length(lx, lh, p, q);
+    if (out.size() < out_len) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<SampleT> x_copy(scratch.allocator());
+    const SampleT* x_base = x.data();
+    if (out.data() < x_base + lx && x_base < out.data() + out_len) {
+        x_copy = Array<SampleT>::from(x, scratch.allocator());
+        x_base = x_copy.data();
+    }
+
+    Array<usize> sub_off(p, scratch.allocator());
+    Array<usize> sub_len(p, scratch.allocator());
+    usize total_packed = 0;
+    for (usize ph = 0; ph < p; ++ph) {
+        sub_off[ph] = total_packed;
+        const usize len = (ph < lh) ? ((lh - 1 - ph) / p + 1) : 0;
+        sub_len[ph] = len;
+        total_packed += len;
+    }
+    Array<TapT> h_poly(total_packed, scratch.allocator());
+    for (usize ph = 0; ph < p; ++ph) {
+        const usize len = sub_len[ph];
+        TapT* hp = h_poly.data() + sub_off[ph];
+        for (usize u = 0; u < len; ++u) {
+            hp[u] = h[ph + (len - 1 - u) * p];
+        }
+    }
+
+    const SampleT z0{};
+    const i64 ilx = as<i64>(lx);
+    for (usize m = 0; m < out_len; ++m) {
+        const usize n = m * q;
+        const usize ph = n % p;
+        const usize len = sub_len[ph];
+        if (len == 0) {
+            out[m] = z0;
+            continue;
+        }
+        const i64 k_hi = as<i64>(n / p);
+        const i64 k_start = k_hi - as<i64>(len - 1);
+        const i64 u_lo = (k_start < 0) ? -k_start : 0;
+        const i64 u_hi = keel::min(as<i64>(len), ilx - k_start);
+        if (u_lo >= u_hi) {
+            out[m] = z0;
+            continue;
+        }
+        const SampleT* xp = x_base + as<usize>(k_start + u_lo);
+        const TapT* hp = h_poly.data() + sub_off[ph] + as<usize>(u_lo);
+        const usize cnt = as<usize>(u_hi - u_lo);
+        out[m] = internal::dot_kernel(hp, xp, cnt);
+    }
+    return Error::ok();
+}
+
+template <typename SampleT, typename TapT>
+Error resample_poly_impl(ArrayRef<SampleT> x, usize p, usize q, i32 n_order, f64 beta,
+                         Array<SampleT>& y_out, Array<TapT>* b_out, Allocator* alloc) {
     if (p == 0 || q == 0 || !keel::is_finite(beta) || beta < 0.0) {
         return ErrorCode::InvalidArgument;
     }
@@ -64,9 +134,9 @@ Error resample_impl(ArrayRef<f64> x, usize p, usize q, i32 n_order, f64 beta, Ar
 
     const f64 scale = (keel::abs(sum_fk) > 0.0) ? (as<f64>(p) / sum_fk) : 0.0;
     if (b_out != nullptr) {
-        *b_out = Array<f64>(as<usize>(l_len), 0.0, alloc);
+        *b_out = Array<TapT>(as<usize>(l_len), as<TapT>(0), alloc);
         for (i32 i = 0; i < l_len; ++i) {
-            (*b_out)[as<usize>(i)] = scale * fk[as<usize>(i)];
+            (*b_out)[as<usize>(i)] = as<TapT>(scale * fk[as<usize>(i)]);
         }
     }
 
@@ -75,115 +145,39 @@ Error resample_impl(ArrayRef<f64> x, usize p, usize q, i32 n_order, f64 beta, Ar
     const i64 l_half2 = l_half + nz;
 
     const usize hh_len = as<usize>(nz) + as<usize>(l_len);
-    Array<f64> hh(hh_len, 0.0, scratch.allocator());
+    Array<TapT> hh(hh_len, as<TapT>(0), scratch.allocator());
     for (i32 i = 0; i < l_len; ++i) {
-        hh[as<usize>(nz) + as<usize>(i)] = scale * fk[as<usize>(i)];
+        hh[as<usize>(nz) + as<usize>(i)] = as<TapT>(scale * fk[as<usize>(i)]);
     }
 
     const usize yfn = upfirdn_length(nx, hh_len, p, q);
-    Array<f64> yfull(yfn, 0.0, scratch.allocator());
-    KEEL_TRY(upfirdn(x, hh.as_ref(), p, q, yfull.as_mut_ref(), scratch.allocator()));
+    const SampleT z0{};
+    Array<SampleT> yfull(yfn, z0, scratch.allocator());
+    KEEL_TRY(upfirdn_impl<SampleT, TapT>(x, hh.as_ref(), p, q, yfull.as_mut_ref(),
+                                         scratch.allocator()));
 
     const i64 delay = l_half2 / as<i64>(q);
     const i64 ly = as<i64>((nx * p + q - 1) / q);
     const usize out_len = (ly > 0) ? as<usize>(ly) : 0;
-    y_out = Array<f64>(out_len, 0.0, alloc);
+    y_out = Array<SampleT>(out_len, z0, alloc);
     for (usize i = 0; i < out_len; ++i) {
         const i64 idx = delay + as<i64>(i);
-        y_out[i] = (idx >= 0 && as<usize>(idx) < yfn) ? yfull[as<usize>(idx)] : 0.0;
+        y_out[i] = (idx >= 0 && as<usize>(idx) < yfn) ? yfull[as<usize>(idx)] : z0;
     }
     return Error::ok();
 }
 
-} // namespace
-
-Error upfirdn(ArrayRef<f64> x, ArrayRef<f64> h, usize p, usize q, MutArrayRef<f64> out,
-              Allocator* alloc) {
-    if (p == 0 || q == 0) {
-        return ErrorCode::InvalidArgument;
-    }
-    const usize lx = x.size();
-    const usize lh = h.size();
-    if (lx == 0 || lh == 0) {
-        return Error::ok();
-    }
-    const usize out_len = upfirdn_length(lx, lh, p, q);
-    if (out.size() < out_len) {
-        return ErrorCode::InvalidArgument;
-    }
-
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> x_copy(scratch.allocator());
-    const f64* x_base = x.data();
-    if (out.data() < x_base + lx && x_base < out.data() + out_len) {
-        x_copy = Array<f64>::from(x, scratch.allocator());
-        x_base = x_copy.data();
-    }
-
-    Array<usize> sub_off(p, scratch.allocator());
-    Array<usize> sub_len(p, scratch.allocator());
-    usize total_packed = 0;
-    for (usize ph = 0; ph < p; ++ph) {
-        sub_off[ph] = total_packed;
-        const usize len = (ph < lh) ? ((lh - 1 - ph) / p + 1) : 0;
-        sub_len[ph] = len;
-        total_packed += len;
-    }
-    Array<f64> h_poly(total_packed, scratch.allocator());
-    for (usize ph = 0; ph < p; ++ph) {
-        const usize len = sub_len[ph];
-        f64* hp = h_poly.data() + sub_off[ph];
-        for (usize u = 0; u < len; ++u) {
-            hp[u] = h[ph + (len - 1 - u) * p];
-        }
-    }
-
-    const i64 ilx = as<i64>(lx);
-    for (usize m = 0; m < out_len; ++m) {
-        const usize n = m * q;
-        const usize ph = n % p;
-        const usize len = sub_len[ph];
-        if (len == 0) {
-            out[m] = 0.0;
-            continue;
-        }
-        const i64 k_hi = as<i64>(n / p);
-        const i64 k_start = k_hi - as<i64>(len - 1);
-        const i64 u_lo = (k_start < 0) ? -k_start : 0;
-        const i64 u_hi = min(as<i64>(len), ilx - k_start);
-        if (u_lo >= u_hi) {
-            out[m] = 0.0;
-            continue;
-        }
-        const f64* xp = x_base + (k_start + u_lo);
-        const f64* hp = h_poly.data() + sub_off[ph] + u_lo;
-        const usize cnt = as<usize>(u_hi - u_lo);
-        f64 a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        usize u = 0;
-        for (; u + 4 <= cnt; u += 4) {
-            a0 += xp[u] * hp[u];
-            a1 += xp[u + 1] * hp[u + 1];
-            a2 += xp[u + 2] * hp[u + 2];
-            a3 += xp[u + 3] * hp[u + 3];
-        }
-        f64 acc = (a0 + a1) + (a2 + a3);
-        for (; u < cnt; ++u) {
-            acc += xp[u] * hp[u];
-        }
-        out[m] = acc;
-    }
-    return Error::ok();
-}
-
-Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out,
-              Allocator* alloc) {
+template <typename T>
+Error fftfilt_real_impl(ArrayRef<T> b, ArrayRef<T> x, usize nfft, MutArrayRef<T> out,
+                        Allocator* alloc) {
+    using C = keel::Complex<T>;
     const usize nb = b.size();
     const usize nx = x.size();
     if (out.size() < nx) {
         return ErrorCode::InvalidArgument;
     }
     if (nb == 0 || nx == 0) {
-        for (usize i = 0; i < nx; ++i) out[i] = 0.0;
+        for (usize i = 0; i < nx; ++i) out[i] = as<T>(0);
         return Error::ok();
     }
 
@@ -201,29 +195,29 @@ Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> x_copy(scratch.allocator());
-    ArrayRef<f64> x_src = x;
+    Array<T> x_copy(scratch.allocator());
+    ArrayRef<T> x_src = x;
     if (out.data() < x.data() + nx && x.data() < out.data() + nx) {
-        x_copy = Array<f64>::from(x, scratch.allocator());
+        x_copy = Array<T>::from(x, scratch.allocator());
         x_src = x_copy.as_ref();
     }
 
     const usize n_half = nfft / 2 + 1;
-    Array<f64> b_pad(nfft, 0.0, scratch.allocator());
+    Array<T> b_pad(nfft, as<T>(0), scratch.allocator());
     for (usize i = 0; i < nb; ++i) b_pad[i] = b[i];
-    Array<c64> bf(n_half, c64(0.0, 0.0), scratch.allocator());
+    Array<C> bf(n_half, C(as<T>(0), as<T>(0)), scratch.allocator());
     KEEL_TRY(keel::fft::rfft_1d(b_pad.as_ref(), bf.as_mut_ref(), scratch.allocator()));
 
-    Array<f64> x_pad(nfft, 0.0, scratch.allocator());
-    Array<c64> xf(n_half, c64(0.0, 0.0), scratch.allocator());
-    Array<f64> y_blk(nfft, 0.0, scratch.allocator());
+    Array<T> x_pad(nfft, as<T>(0), scratch.allocator());
+    Array<C> xf(n_half, C(as<T>(0), as<T>(0)), scratch.allocator());
+    Array<T> y_blk(nfft, as<T>(0), scratch.allocator());
 
-    for (usize i = 0; i < nx; ++i) out[i] = 0.0;
+    for (usize i = 0; i < nx; ++i) out[i] = as<T>(0);
 
     for (usize pos = 0; pos < nx; pos += block_l) {
         const usize l = keel::min(block_l, nx - pos);
         for (usize i = 0; i < l; ++i) x_pad[i] = x_src[pos + i];
-        for (usize i = l; i < nfft; ++i) x_pad[i] = 0.0;
+        for (usize i = l; i < nfft; ++i) x_pad[i] = as<T>(0);
         KEEL_TRY(keel::fft::rfft_1d(x_pad.as_ref(), xf.as_mut_ref(), scratch.allocator()));
         for (usize i = 0; i < n_half; ++i) xf[i] *= bf[i];
         KEEL_TRY(keel::fft::irfft_1d(xf.as_ref(), nfft, y_blk.as_mut_ref(), scratch.allocator()));
@@ -235,15 +229,18 @@ Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out
     return Error::ok();
 }
 
-Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out,
-              Allocator* alloc) {
+template <typename T>
+Error fftfilt_complex_impl(ArrayRef<keel::Complex<T>> b, ArrayRef<keel::Complex<T>> x, usize nfft,
+                           MutArrayRef<keel::Complex<T>> out, Allocator* alloc) {
+    using C = keel::Complex<T>;
     const usize nb = b.size();
     const usize nx = x.size();
     if (out.size() < nx) {
         return ErrorCode::InvalidArgument;
     }
+    const C z0(as<T>(0), as<T>(0));
     if (nb == 0 || nx == 0) {
-        for (usize i = 0; i < nx; ++i) out[i] = c64(0.0, 0.0);
+        for (usize i = 0; i < nx; ++i) out[i] = z0;
         return Error::ok();
     }
 
@@ -261,25 +258,25 @@ Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<c64> x_copy(scratch.allocator());
-    ArrayRef<c64> x_src = x;
+    Array<C> x_copy(scratch.allocator());
+    ArrayRef<C> x_src = x;
     if (out.data() < x.data() + nx && x.data() < out.data() + nx) {
-        x_copy = Array<c64>::from(x, scratch.allocator());
+        x_copy = Array<C>::from(x, scratch.allocator());
         x_src = x_copy.as_ref();
     }
 
-    Array<c64> bf(nfft, c64(0.0, 0.0), scratch.allocator());
+    Array<C> bf(nfft, z0, scratch.allocator());
     for (usize i = 0; i < nb; ++i) bf[i] = b[i];
     KEEL_TRY(keel::fft::fft_1d_inplace(bf.as_mut_ref(), keel::fft::FftNormalization::Backward,
                                        scratch.allocator()));
 
-    Array<c64> xf(nfft, c64(0.0, 0.0), scratch.allocator());
-    for (usize i = 0; i < nx; ++i) out[i] = c64(0.0, 0.0);
+    Array<C> xf(nfft, z0, scratch.allocator());
+    for (usize i = 0; i < nx; ++i) out[i] = z0;
 
     for (usize pos = 0; pos < nx; pos += block_l) {
         const usize l = keel::min(block_l, nx - pos);
         for (usize i = 0; i < l; ++i) xf[i] = x_src[pos + i];
-        for (usize i = l; i < nfft; ++i) xf[i] = c64(0.0, 0.0);
+        for (usize i = l; i < nfft; ++i) xf[i] = z0;
         KEEL_TRY(keel::fft::fft_1d_inplace(xf.as_mut_ref(), keel::fft::FftNormalization::Backward,
                                            scratch.allocator()));
         for (usize i = 0; i < nfft; ++i) xf[i] *= bf[i];
@@ -291,6 +288,58 @@ Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out
         }
     }
     return Error::ok();
+}
+
+} // namespace
+
+Error upfirdn(ArrayRef<f64> x, ArrayRef<f64> h, usize p, usize q, MutArrayRef<f64> out,
+              Allocator* alloc) {
+    return upfirdn_impl<f64, f64>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn(ArrayRef<f32> x, ArrayRef<f32> h, usize p, usize q, MutArrayRef<f32> out,
+              Allocator* alloc) {
+    return upfirdn_impl<f32, f32>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn(ArrayRef<c64> x, ArrayRef<f64> h, usize p, usize q, MutArrayRef<c64> out,
+              Allocator* alloc) {
+    return upfirdn_impl<c64, f64>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn(ArrayRef<c64> x, ArrayRef<c64> h, usize p, usize q, MutArrayRef<c64> out,
+              Allocator* alloc) {
+    return upfirdn_impl<c64, c64>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn(ArrayRef<c32> x, ArrayRef<f32> h, usize p, usize q, MutArrayRef<c32> out,
+              Allocator* alloc) {
+    return upfirdn_impl<c32, f32>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn(ArrayRef<c32> x, ArrayRef<c32> h, usize p, usize q, MutArrayRef<c32> out,
+              Allocator* alloc) {
+    return upfirdn_impl<c32, c32>(x, h, p, q, out, alloc);
+}
+
+Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out,
+              Allocator* alloc) {
+    return fftfilt_real_impl<f64>(b, x, nfft, out, alloc);
+}
+
+Error fftfilt(ArrayRef<f32> b, ArrayRef<f32> x, usize nfft, MutArrayRef<f32> out,
+              Allocator* alloc) {
+    return fftfilt_real_impl<f32>(b, x, nfft, out, alloc);
+}
+
+Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out,
+              Allocator* alloc) {
+    return fftfilt_complex_impl<f64>(b, x, nfft, out, alloc);
+}
+
+Error fftfilt(ArrayRef<c32> b, ArrayRef<c32> x, usize nfft, MutArrayRef<c32> out,
+              Allocator* alloc) {
+    return fftfilt_complex_impl<f32>(b, x, nfft, out, alloc);
 }
 
 Result<Array<f64>> decimate(ArrayRef<f64> x, usize factor, Allocator* alloc) {
@@ -321,15 +370,43 @@ Result<Array<f64>> decimate(ArrayRef<f64> x, usize factor, Allocator* alloc) {
 Result<Array<f64>> resample(ArrayRef<f64> x, usize p, usize q, i32 n_order, f64 beta,
                             Allocator* alloc) {
     Array<f64> y(alloc);
-    KEEL_TRY(resample_impl(x, p, q, n_order, beta, y, nullptr, alloc));
+    KEEL_TRY((resample_poly_impl<f64, f64>(x, p, q, n_order, beta, y, nullptr, alloc)));
     return y;
 }
 
 Result<ResampleResult> resample_with_filter(ArrayRef<f64> x, usize p, usize q, i32 n_order,
                                             f64 beta, Allocator* alloc) {
     ResampleResult res{Array<f64>(alloc), Array<f64>(alloc)};
-    KEEL_TRY(resample_impl(x, p, q, n_order, beta, res.y, &res.b, alloc));
+    KEEL_TRY((resample_poly_impl<f64, f64>(x, p, q, n_order, beta, res.y, &res.b, alloc)));
     return res;
+}
+
+Result<Array<f32>> resample(ArrayRef<f32> x, usize p, usize q, i32 n_order, f64 beta,
+                            Allocator* alloc) {
+    Array<f32> y(alloc);
+    KEEL_TRY((resample_poly_impl<f32, f32>(x, p, q, n_order, beta, y, nullptr, alloc)));
+    return y;
+}
+
+Result<ResampleResultF32> resample_with_filter(ArrayRef<f32> x, usize p, usize q, i32 n_order,
+                                               f64 beta, Allocator* alloc) {
+    ResampleResultF32 res{Array<f32>(alloc), Array<f32>(alloc)};
+    KEEL_TRY((resample_poly_impl<f32, f32>(x, p, q, n_order, beta, res.y, &res.b, alloc)));
+    return res;
+}
+
+Result<Array<c64>> resample(ArrayRef<c64> x, usize p, usize q, i32 n_order, f64 beta,
+                            Allocator* alloc) {
+    Array<c64> y(alloc);
+    KEEL_TRY((resample_poly_impl<c64, f64>(x, p, q, n_order, beta, y, nullptr, alloc)));
+    return y;
+}
+
+Result<Array<c32>> resample(ArrayRef<c32> x, usize p, usize q, i32 n_order, f64 beta,
+                            Allocator* alloc) {
+    Array<c32> y(alloc);
+    KEEL_TRY((resample_poly_impl<c32, f32>(x, p, q, n_order, beta, y, nullptr, alloc)));
+    return y;
 }
 
 } // namespace stem::signal
