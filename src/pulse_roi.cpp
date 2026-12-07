@@ -474,4 +474,108 @@ Result<Array<SigRoi>> removesigroi(ArrayRef<SigRoi> rois, i64 max_len, Allocator
     return out;
 }
 
+void sigrangebinmask_gt(ArrayRef<f64> x, f64 threshold, MutArrayRef<u8> out) noexcept {
+    const usize n = (x.size() < out.size()) ? x.size() : out.size();
+    for (usize i = 0u; i < n; ++i) {
+        out[i] = (x[i] > threshold) ? u8{1} : u8{0};
+    }
+}
+
+void sigrangebinmask_range(ArrayRef<f64> x, f64 lo, f64 hi, MutArrayRef<u8> out) noexcept {
+    const usize n = (x.size() < out.size()) ? x.size() : out.size();
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = x[i];
+        out[i] = (v >= lo && v <= hi) ? u8{1} : u8{0};
+    }
+}
+
+Result<BufferFramesResult> buffer_frames(ArrayRef<f64> x, i32 frame_len, i32 overlap,
+                                         bool no_delay, usize underlap_offset,
+                                         ArrayRef<f64> init_cond, bool force_complete_only,
+                                         Allocator* alloc) {
+    if (frame_len <= 0) {
+        return BufferFramesResult{Array<f64>(alloc), 0u, 0u, 0u, 0u};
+    }
+    const usize n_sig = x.size();
+    const usize nn = as<usize>(frame_len);
+    const i32 hop = frame_len - overlap;
+
+    if (overlap < 0) {
+        const usize max_off = as<usize>(-overlap);
+        if (underlap_offset > max_off) {
+            return ErrorCode::InvalidArgument;
+        }
+        const usize start_n = (underlap_offset < n_sig) ? (n_sig - underlap_offset) : 0u;
+        const usize step = as<usize>(hop);
+        usize num_frames = 0u;
+        if (start_n >= nn) {
+            num_frames = (start_n - nn) / step + 1u;
+        } else if (!force_complete_only && start_n > 0u) {
+            num_frames = 1u;
+        }
+        Array<f64> y(nn * num_frames, 0.0, alloc);
+        if (num_frames == 0u) {
+            return BufferFramesResult{keel::move(y), nn, 0u, underlap_offset, n_sig};
+        }
+        for (usize f = 0u; f < num_frames; ++f) {
+            const usize base = underlap_offset + f * step;
+            for (usize i = 0u; i < nn; ++i) {
+                if (base + i < n_sig) {
+                    y[i + f * nn] = x[base + i];
+                }
+            }
+        }
+        const usize last_consumed = underlap_offset + (num_frames - 1u) * step + nn;
+        const usize p_start = (last_consumed < n_sig) ? last_consumed : n_sig;
+        return BufferFramesResult{keel::move(y), nn, num_frames, p_start, n_sig};
+    }
+
+    if (hop <= 0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize hop_p = as<usize>(hop);
+    usize init_len = (overlap > 0 && !no_delay) ? as<usize>(overlap) : 0u;
+    if (overlap > 0 && !no_delay && !init_cond.empty() && init_cond.size() != init_len) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize eff_n = n_sig + init_len;
+    usize num_complete = 0u;
+    if (eff_n >= nn) {
+        num_complete = (eff_n - nn) / hop_p + 1u;
+    }
+    usize num_frames_one_out = num_complete;
+    const usize last_consumed =
+        num_complete * hop_p + ((num_complete > 0u && overlap > 0) ? as<usize>(overlap) : 0u);
+    if (last_consumed < eff_n) {
+        ++num_frames_one_out;
+    }
+    if (num_complete == 0u && eff_n > 0u) {
+        num_frames_one_out = 1u;
+    }
+
+    const usize num_frames_out = force_complete_only ? num_complete : num_frames_one_out;
+    Array<f64> y(nn * num_frames_out, 0.0, alloc);
+    for (usize f = 0u; f < num_frames_out; ++f) {
+        const usize base = f * hop_p;
+        for (usize i = 0u; i < nn; ++i) {
+            const usize idx = base + i;
+            if (idx < init_len) {
+                y[i + f * nn] = init_cond.empty() ? 0.0 : init_cond[idx];
+            } else {
+                const usize xi = idx - init_len;
+                y[i + f * nn] = (xi < n_sig) ? x[xi] : 0.0;
+            }
+        }
+    }
+
+    const usize last_consumed_complete =
+        (num_complete > 0u) ? ((num_complete - 1u) * hop_p + nn) : 0u;
+    usize z_start = (last_consumed_complete > init_len) ? (last_consumed_complete - init_len) : 0u;
+    if (num_complete == 0u) {
+        z_start = 0u;
+    }
+    return BufferFramesResult{keel::move(y), nn, num_frames_out, keel::min(z_start, n_sig), n_sig};
+}
+
 } // namespace stem::signal

@@ -89,6 +89,29 @@ if(NOT TARGET stem::poly)
     FetchContent_MakeAvailable(stem_poly)
 endif()
 
+if(NOT TARGET stem::interp)
+    find_package(stem_interp QUIET CONFIG)
+    if(TARGET stem::stem_interp AND NOT TARGET stem::interp)
+        add_library(stem::interp ALIAS stem::stem_interp)
+    endif()
+endif()
+if(NOT TARGET stem::interp)
+    include(FetchContent)
+    set(STEM_INTERP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../interp/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_STEM_INTERP)
+        set(FETCHCONTENT_SOURCE_DIR_STEM_INTERP "${CMAKE_CURRENT_SOURCE_DIR}/../interp" CACHE PATH "Local stem_interp checkout")
+    endif()
+    if(STEM_SIGNAL_NO_EXCEPTIONS_RTTI)
+        set(STEM_INTERP_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+    endif()
+    FetchContent_Declare(
+        stem_interp
+        GIT_REPOSITORY https://github.com/stemcpp/interp.git
+        GIT_TAG        3cbbc691ae3f6a9b183e639829962e5549b617a6
+    )
+    FetchContent_MakeAvailable(stem_interp)
+endif()
+
 if(STEM_SIGNAL_WITH_HIGHWAY)
     if(NOT TARGET hwy)
         find_package(hwy QUIET CONFIG)
@@ -166,7 +189,7 @@ add_library(stem::signal ALIAS stem_signal)
 
 target_link_libraries(stem_signal
     PUBLIC  keel::keel
-    PRIVATE keel::fft stem::poly
+    PRIVATE keel::fft stem::poly stem::interp
 )
 if(STEM_SIGNAL_WITH_HIGHWAY)
     target_link_libraries(stem_signal PRIVATE hwy)

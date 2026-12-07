@@ -390,6 +390,8 @@ template <typename T = f64>
                                  MutArrayRef<f64> lower = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Error envelope_rms(ArrayRef<f64> x, usize window_len, MutArrayRef<f64> upper,
                                  MutArrayRef<f64> lower = {}) noexcept;
+[[nodiscard]] Error envelope_peak(ArrayRef<f64> x, usize min_dist, MutArrayRef<f64> upper,
+                                  MutArrayRef<f64> lower = {}, Allocator* alloc = nullptr);
 
 // ============================================================================
 // Smoothing, Gap-Filling & Peak Detection
@@ -913,6 +915,13 @@ struct StateSpaceResult {
 [[nodiscard]] Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
                                      Allocator* alloc = nullptr);
 
+// Scale cascaded transfer-function numerator rows (`K x Q` column-major) by `sv`
+// (`sv.size() == 1` overall scalar or `sv.size() == K + 1` per-section + overall scale).
+[[nodiscard]] Error scale_filter_sections(MatRef<f64> ctf_num, ArrayRef<f64> sv,
+                                          MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error scale_filter_sections(MatRef<c64> ctf_num, ArrayRef<c64> sv,
+                                          MutMatRef<c64> out) noexcept;
+
 // ============================================================================
 // Convolution, Deconvolution & Correlation Extensions
 // ============================================================================
@@ -1330,11 +1339,19 @@ struct TsaResult {
 [[nodiscard]] Result<f64> spectral_kurtosis(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> spectral_skewness(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 
+struct SfdrFullResult {
+    f64 sfdr_db = 0.0;
+    f64 spur_power_db = 0.0;
+    f64 spur_freq = 0.0;
+};
+
 // Harmonic distortion / SNR family (Kaiser beta=38 periodogram).
 [[nodiscard]] Result<f64> snr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> sinad_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> thd_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SfdrFullResult> sfdr_full_time(ArrayRef<f64> x, f64 fs,
+                                                    Allocator* alloc = nullptr);
 
 // Zoom-CZT power spectrum & spectrogram (`x` is `n_samples x n_channels` column-major).
 [[nodiscard]] Result<PspectrumResult> pspectrum(MatRef<f64> x, const PspectrumOptions& opts = {},
@@ -1469,6 +1486,59 @@ struct SigRoi {
                                                 Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<SigRoi>> removesigroi(ArrayRef<SigRoi> rois, i64 max_len,
                                                  Allocator* alloc = nullptr);
+
+void sigrangebinmask_gt(ArrayRef<f64> x, f64 threshold, MutArrayRef<u8> out) noexcept;
+void sigrangebinmask_range(ArrayRef<f64> x, f64 lo, f64 hi, MutArrayRef<u8> out) noexcept;
+
+template <typename T>
+[[nodiscard]] inline Result<Array<T>> extractsigroi_concat(ArrayRef<T> x, ArrayRef<SigRoi> rois,
+                                                           Allocator* alloc = nullptr) {
+    const i64 len = keel::as<i64>(x.size());
+    usize total_len = 0u;
+    for (usize i = 0u; i < rois.size(); ++i) {
+        const i64 s = keel::max<i64>(0, rois[i].start);
+        const i64 e = keel::min<i64>(len - 1, rois[i].end);
+        if (e >= s) {
+            total_len += keel::as<usize>(e - s + 1);
+        }
+    }
+    Array<T> out(total_len, T{}, alloc);
+    usize pos = 0u;
+    for (usize i = 0u; i < rois.size(); ++i) {
+        const i64 s = keel::max<i64>(0, rois[i].start);
+        const i64 e = keel::min<i64>(len - 1, rois[i].end);
+        for (i64 k = s; k <= e; ++k) {
+            out[pos] = x[keel::as<usize>(k)];
+            ++pos;
+        }
+    }
+    return out;
+}
+
+struct BufferFramesResult {
+    Array<f64> frames; // frame_len x num_frames column-major
+    usize frame_len = 0;
+    usize num_frames = 0;
+    usize partial_start = 0;
+    usize partial_end = 0;
+
+    BufferFramesResult() noexcept = default;
+    explicit BufferFramesResult(Allocator* alloc) noexcept : frames(alloc) {}
+    BufferFramesResult(Array<f64> frames_in, usize fl_in, usize nf_in, usize ps_in,
+                       usize pe_in) noexcept
+        : frames(keel::move(frames_in)),
+          frame_len(fl_in),
+          num_frames(nf_in),
+          partial_start(ps_in),
+          partial_end(pe_in) {}
+};
+
+// Frame partitioning with overlap (`p > 0`), zero-overlap (`p == 0`), or underlap (`p < 0`).
+[[nodiscard]] Result<BufferFramesResult> buffer_frames(ArrayRef<f64> x, i32 frame_len, i32 overlap,
+                                                       bool no_delay, usize underlap_offset,
+                                                       ArrayRef<f64> init_cond,
+                                                       bool force_complete_only,
+                                                       Allocator* alloc = nullptr);
 
 } // namespace stem::signal
 

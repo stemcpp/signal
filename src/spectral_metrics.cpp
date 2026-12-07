@@ -725,13 +725,18 @@ Result<f64> thd_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     return safe_db(h.p_harm, h.p_sig);
 }
 
-Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+namespace {
+
+struct SfdrTones {
+    f64 p_fund = 0.0;
+    f64 p_spur = 0.0;
+    f64 f_spur = 0.0;
+};
+
+Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     const usize n = x.size();
-    if (n < 2) {
-        return Limits<f64>::quiet_nan();
-    }
-    const f64 fs_eff = (fs > 0.0) ? fs : 1.0;
     ArenaTemp scratch = keel::get_scratch(alloc);
+    const f64 fs_eff = (fs > 0.0) ? fs : 1.0;
     Array<f64> w(n, 0.0, scratch.allocator());
     KEEL_TRY(kaiser(38.0, w.as_mut_ref()));
     f64 sum_w = 0.0;
@@ -756,7 +761,7 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
         f[k] = as<f64>(k) * df;
     }
 
-    auto get_tone = [&](i32 idx_tone, i32& out_left, i32& out_right) noexcept -> f64 {
+    auto get_tone = [&](i32 idx_tone, i32& out_left, i32& out_right, f64& out_freq) noexcept -> f64 {
         i32 i_l = idx_tone - 1;
         i32 i_r = idx_tone + 1;
         while (i_l >= 0 && pxx[as<usize>(i_l)] <= pxx[as<usize>(i_l + 1)]) --i_l;
@@ -766,6 +771,7 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
         out_left = i_l;
         out_right = i_r;
         f64 power = 0.0;
+        f64 f_num = 0.0;
         if (i_l < i_r) {
             const i32 len = i_r - i_l + 1;
             for (i32 k = 0; k < len; ++k) {
@@ -777,11 +783,15 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
                 } else {
                     w_bin = 0.5 * (f[as<usize>(i_l + k + 1)] - f[as<usize>(i_l + k - 1)]);
                 }
-                power += pxx[as<usize>(i_l + k)] * w_bin;
+                const f64 dp = pxx[as<usize>(i_l + k)] * w_bin;
+                power += dp;
+                f_num += f[as<usize>(i_l + k)] * dp;
             }
         } else {
             power = pxx[as<usize>(i_r)] * df;
+            f_num = f[as<usize>(i_r)] * power;
         }
+        out_freq = (power > 0.0) ? (f_num / power) : f[as<usize>(idx_tone)];
         if (power < rbw * pxx[as<usize>(idx_tone)]) {
             power = rbw * pxx[as<usize>(idx_tone)];
         }
@@ -799,13 +809,14 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     pxx[0] *= 2.0;
     i32 dc_l = 0;
     i32 dc_r = 0;
-    (void)get_tone(0, dc_l, dc_r);
+    f64 dummy_f = 0.0;
+    (void)get_tone(0, dc_l, dc_r, dummy_f);
     for (i32 k = dc_l; k <= dc_r; ++k) pxx[as<usize>(k)] = 0.0;
 
     const i32 i_fund = argmax_pxx();
     i32 f_l = 0;
     i32 f_r = 0;
-    const f64 p_fund = get_tone(i_fund, f_l, f_r);
+    const f64 p_fund = get_tone(i_fund, f_l, f_r, dummy_f);
     for (i32 k = f_l; k <= f_r; ++k) pxx[as<usize>(k)] = 0.0;
 
     const i32 spur_bin = argmax_pxx();
@@ -817,9 +828,33 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     }
     i32 s_l = 0;
     i32 s_r = 0;
-    const f64 p_spur = get_tone(i_spur, s_l, s_r);
+    f64 f_spur = 0.0;
+    const f64 p_spur = get_tone(i_spur, s_l, s_r, f_spur);
+    return SfdrTones{p_fund, p_spur, f_spur};
+}
 
-    return safe_db(p_fund, p_spur);
+} // namespace
+
+Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (x.size() < 2) {
+        return Limits<f64>::quiet_nan();
+    }
+    KEEL_TRY_ASSIGN(const SfdrTones t, compute_sfdr_tones(x, fs, alloc));
+    return safe_db(t.p_fund, t.p_spur);
+}
+
+Result<SfdrFullResult> sfdr_full_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    if (x.size() < 2) {
+        const f64 qnan = Limits<f64>::quiet_nan();
+        return SfdrFullResult{qnan, qnan, qnan};
+    }
+    KEEL_TRY_ASSIGN(const SfdrTones t, compute_sfdr_tones(x, fs, alloc));
+    const f64 inf = Limits<f64>::infinity();
+    const f64 r_db = (t.p_fund <= 0.0)   ? -inf
+                   : (t.p_spur <= 0.0)   ? inf
+                                         : (10.0 * keel::log10(t.p_fund / t.p_spur));
+    const f64 sp_db = (t.p_spur <= 0.0) ? -inf : (10.0 * keel::log10(t.p_spur));
+    return SfdrFullResult{r_db, sp_db, t.f_spur};
 }
 
 Result<PspectrumResult> pspectrum(MatRef<f64> x, const PspectrumOptions& opts, Allocator* alloc) {

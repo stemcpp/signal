@@ -596,4 +596,68 @@ Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d, A
     return out;
 }
 
+Error scale_filter_sections(MatRef<f64> ctf_num, ArrayRef<f64> sv, MutMatRef<f64> out) noexcept {
+    const usize k_rows = ctf_num.rows();
+    const usize q_cols = ctf_num.cols();
+    if (out.rows() != k_rows || out.cols() != q_cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize nsv = sv.size();
+    const bool scalar_g = (nsv == 1u);
+    const bool vector_g = (nsv == k_rows + 1u);
+    if (!scalar_g && !vector_g) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 overall = scalar_g ? sv[0] : sv[k_rows];
+    const f64 root =
+        (k_rows == 0u) ? 0.0 : keel::pow(keel::abs(overall), 1.0 / as<f64>(k_rows));
+    const f64 sgn = (overall > 0.0) ? 1.0 : ((overall < 0.0) ? -1.0 : 0.0);
+    const f64* src = ctf_num.data();
+    f64* dst = out.data();
+    for (usize k = 0u; k < k_rows; ++k) {
+        f64 factor = vector_g ? (root * sv[k]) : root;
+        if (k + 1u == k_rows) factor *= sgn;
+        for (usize j = 0u; j < q_cols; ++j) {
+            const usize idx = k + j * k_rows;
+            dst[idx] = factor * src[idx];
+        }
+    }
+    return Error::ok();
+}
+
+Error scale_filter_sections(MatRef<c64> ctf_num, ArrayRef<c64> sv, MutMatRef<c64> out) noexcept {
+    const usize k_rows = ctf_num.rows();
+    const usize q_cols = ctf_num.cols();
+    if (out.rows() != k_rows || out.cols() != q_cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize nsv = sv.size();
+    const bool scalar_g = (nsv == 1u);
+    const bool vector_g = (nsv == k_rows + 1u);
+    if (!scalar_g && !vector_g) {
+        return ErrorCode::InvalidArgument;
+    }
+    const c64 overall = scalar_g ? sv[0] : sv[k_rows];
+    const f64 mag = keel::abs(overall);
+    const f64 root = (k_rows == 0u) ? 0.0 : keel::pow(mag, 1.0 / as<f64>(k_rows));
+    c64 sgn(0.0, 0.0);
+    if (overall.imag() == 0.0) {
+        const f64 r = overall.real();
+        sgn = (r > 0.0) ? c64(1.0, 0.0) : ((r < 0.0) ? c64(-1.0, 0.0) : c64(0.0, 0.0));
+    } else if (mag > 0.0) {
+        sgn = overall / mag;
+    }
+    const c64* src = ctf_num.data();
+    c64* dst = out.data();
+    for (usize k = 0u; k < k_rows; ++k) {
+        c64 factor = vector_g ? (root * sv[k]) : c64(root, 0.0);
+        if (k + 1u == k_rows) factor *= sgn;
+        for (usize j = 0u; j < q_cols; ++j) {
+            const usize idx = k + j * k_rows;
+            dst[idx] = factor * src[idx];
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::signal

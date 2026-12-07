@@ -2808,6 +2808,36 @@ void test_phase2_streaming_dsp() {
             CHECK_NEAR(hy_batch[i], hy_str[i], 1e-13);
         }
     }
+
+    // envelope_peak, buffer_frames, scale_filter_sections, sfdr_full_time
+    {
+        Array<f64> sig_env(64, 0.0);
+        for (usize i = 0; i < 64; ++i) {
+            sig_env[i] = (1.0 + 0.3 * keel::sin(0.1 * as<f64>(i))) * keel::cos(0.9 * as<f64>(i));
+        }
+        Array<f64> env_u(64, 0.0), env_l(64, 0.0);
+        CHECK(sig::envelope_peak(sig_env.as_ref(), 4u, env_u.as_mut_ref(), env_l.as_mut_ref()).is_ok());
+        CHECK(env_u[16] > env_l[16]);
+
+        const f64 bx[7] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
+        auto bf = sig::buffer_frames(ArrayRef<f64>(bx, 7), 3, 1, false, 0u, {}, false);
+        CHECK(bf.is_ok());
+        CHECK(bf->frame_len == 3u && bf->num_frames == 4u);
+
+        const f64 ctf_in[4] = {1.0, 2.0, 0.5, 1.5}; // 2x2 col-major
+        const f64 sv_in[1] = {4.0};
+        f64 ctf_out[4]{};
+        CHECK(sig::scale_filter_sections(
+                  MatRef<f64>(ArrayRef<f64>(ctf_in, 4), 2u, 2u),
+                  ArrayRef<f64>(sv_in, 1),
+                  MutMatRef<f64>(MutArrayRef<f64>(ctf_out, 4), 2u, 2u))
+                  .is_ok());
+        CHECK_NEAR(ctf_out[0], 2.0, 1e-12);
+
+        auto sf_full = sig::sfdr_full_time(sig_env.as_ref(), 1000.0);
+        CHECK(sf_full.is_ok());
+        CHECK(keel::is_finite(sf_full->spur_freq));
+    }
 }
 
 } // namespace
