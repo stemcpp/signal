@@ -957,11 +957,87 @@ void test_conv_xcorr_transforms_multirate() {
 
     // czt matches DFT when w = exp(-2*pi*i/N), a = 1
     c64 cx[4] = {c64(1.0, 0.0), c64(2.0, 0.0), c64(3.0, 0.0), c64(4.0, 0.0)};
-    c64 cy[4]{};
+    f64 rx[4] = {1.0, 2.0, 3.0, 4.0};
+    c64 cy[4]{}, ry[4]{};
     CHECK(sig::czt(cx, 4, keel::polar(1.0, -keel::kTau / 4.0), c64(1.0, 0.0), cy).is_ok());
+    CHECK(sig::czt(keel::ArrayRef<f64>(rx, 4), 4, keel::polar(1.0, -keel::kTau / 4.0), c64(1.0, 0.0), ry).is_ok());
     CHECK_NEAR(cy[0].real(), 10.0, 1e-11);
     CHECK_NEAR(cy[1].real(), -2.0, 1e-11);
     CHECK_NEAR(cy[1].imag(), 2.0, 1e-11);
+    for (usize i = 0; i < 4; ++i) {
+        CHECK_NEAR(ry[i].real(), cy[i].real(), 1e-11);
+        CHECK_NEAR(ry[i].imag(), cy[i].imag(), 1e-11);
+    }
+
+    // interpft_nd on 3-D volume along axis 2 (depth)
+    const usize vdims_in[3] = {2u, 2u, 4u};
+    keel::Array<c64> v3(16, c64(0.0, 0.0));
+    for (usize p = 0; p < 4u; ++p) {
+        for (usize idx_rc = 0; idx_rc < 4u; ++idx_rc) {
+            v3[p * 4u + idx_rc] = c64(keel::as<f64>(idx_rc + 1u) * (1.0 + 0.5 * keel::cos(keel::kTau * keel::as<f64>(p) / 4.0)), 0.0);
+        }
+    }
+    keel::Array<c64> v3_out(32, c64(0.0, 0.0));
+    CHECK(sig::interpft_nd(v3.as_ref(), keel::ArrayRef<usize>(vdims_in, 3u), 8u, 2u, v3_out.as_mut_ref()).is_ok());
+    for (usize p = 0; p < 4u; ++p) {
+        for (usize idx_rc = 0; idx_rc < 4u; ++idx_rc) {
+            CHECK_NEAR(v3_out[(2u * p) * 4u + idx_rc].real(), v3[p * 4u + idx_rc].real(), 1e-11);
+        }
+    }
+
+    // conv_2d_separable matches conv_2d_shaped(A, hcol * hrow^T, shape)
+    const f64 hc[3] = {1.0, 2.0, -1.0};
+    const f64 hr[4] = {0.5, -1.5, 2.0, 1.0};
+    keel::Array<f64> hmat(12, 0.0);
+    for (usize c = 0; c < 4u; ++c)
+        for (usize r = 0; r < 3u; ++r)
+            hmat[c * 3u + r] = hc[r] * hr[c];
+    keel::Array<f64> mat(5u * 6u, 0.0);
+    for (usize i = 0; i < mat.size(); ++i) mat[i] = keel::as<f64>(i + 1u) * 0.25;
+    for (sig::ConvShape sh : {sig::ConvShape::Full, sig::ConvShape::Same, sig::ConvShape::Valid}) {
+        usize orow = 0u, ocol = 0u;
+        sig::conv_2d_shaped_dims(5u, 6u, 3u, 4u, sh, orow, ocol);
+        keel::Array<f64> got_sep(orow * ocol, 0.0), ref_2d(orow * ocol, 0.0);
+        CHECK(sig::conv_2d_separable(keel::ArrayRef<f64>(hc, 3u), keel::ArrayRef<f64>(hr, 4u),
+                                     keel::MatRef<f64>(mat.as_ref(), 5u, 6u), sh,
+                                     keel::MutMatRef<f64>(got_sep.as_mut_ref(), orow, ocol)).is_ok());
+        CHECK(sig::conv_2d_shaped(keel::MatRef<f64>(mat.as_ref(), 5u, 6u),
+                                  keel::MatRef<f64>(hmat.as_ref(), 3u, 4u), sh,
+                                  keel::MutMatRef<f64>(ref_2d.as_mut_ref(), orow, ocol)).is_ok());
+        for (usize i = 0; i < got_sep.size(); ++i) CHECK_NEAR(got_sep[i], ref_2d[i], 1e-11);
+    }
+
+    // interpft_nd downsampling 8 -> 4 preserves even-indexed samples on [1..8]
+    const usize ds_dim = 8u;
+    keel::Array<c64> ds_in(8, c64(0.0, 0.0)), ds_out(4, c64(0.0, 0.0));
+    for (usize i = 0; i < 8u; ++i) ds_in[i] = c64(keel::as<f64>(i + 1u), 0.0);
+    CHECK(sig::interpft_nd(ds_in.as_ref(), keel::ArrayRef<usize>(&ds_dim, 1u), 4u, 0u, ds_out.as_mut_ref()).is_ok());
+    for (usize i = 0; i < 4u; ++i) {
+        CHECK_NEAR(ds_out[i].real(), keel::as<f64>(2u * i + 1u), 1e-11);
+        CHECK_NEAR(ds_out[i].imag(), 0.0, 1e-11);
+    }
+
+    // Complex conv_2d_separable matches conv_2d_shaped
+    const c64 chc[2] = {c64(1.0, 0.5), c64(-0.5, 1.0)};
+    const c64 chr[3] = {c64(0.5, -0.5), c64(1.5, 0.0), c64(0.0, 1.0)};
+    keel::Array<c64> chmat(6, c64(0.0, 0.0)), cmat(4u * 5u, c64(0.0, 0.0));
+    for (usize c = 0; c < 3u; ++c)
+        for (usize r = 0; r < 2u; ++r)
+            chmat[c * 2u + r] = chc[r] * chr[c];
+    for (usize i = 0; i < cmat.size(); ++i) cmat[i] = c64(keel::as<f64>(i + 1u), -0.25 * keel::as<f64>(i % 4u));
+    usize cor = 0u, coc = 0u;
+    sig::conv_2d_shaped_dims(4u, 5u, 2u, 3u, sig::ConvShape::Same, cor, coc);
+    keel::Array<c64> cgot(cor * coc, c64(0.0, 0.0)), cref(cor * coc, c64(0.0, 0.0));
+    CHECK(sig::conv_2d_separable(keel::ArrayRef<c64>(chc, 2u), keel::ArrayRef<c64>(chr, 3u),
+                                 keel::MatRef<c64>(cmat.as_ref(), 4u, 5u), sig::ConvShape::Same,
+                                 keel::MutMatRef<c64>(cgot.as_mut_ref(), cor, coc)).is_ok());
+    CHECK(sig::conv_2d_shaped(keel::MatRef<c64>(cmat.as_ref(), 4u, 5u),
+                              keel::MatRef<c64>(chmat.as_ref(), 2u, 3u), sig::ConvShape::Same,
+                              keel::MutMatRef<c64>(cref.as_mut_ref(), cor, coc)).is_ok());
+    for (usize i = 0; i < cgot.size(); ++i) {
+        CHECK_NEAR(cgot[i].real(), cref[i].real(), 1e-11);
+        CHECK_NEAR(cgot[i].imag(), cref[i].imag(), 1e-11);
+    }
 
     // decimate & resample
     keel::Array<f64> sig64(64, 1.0);

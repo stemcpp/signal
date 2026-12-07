@@ -720,6 +720,63 @@ Error conv_2d_shaped_impl(MatRef<T> a, MatRef<T> b, ConvShape shape, MutMatRef<T
 }
 
 template <typename T>
+Error conv_2d_separable_impl(ArrayRef<T> hcol, ArrayRef<T> hrow, MatRef<T> a,
+                             ConvShape shape, MutMatRef<T> out, Allocator* alloc) {
+    const usize m = a.rows(), n = a.cols();
+    const usize p = hcol.size(), q = hrow.size();
+    usize out_r = 0u, out_c = 0u;
+    conv_2d_shaped_dims(m, n, p, q, shape, out_r, out_c);
+    if (out.rows() != out_r || out.cols() != out_c) return ErrorCode::InvalidArgument;
+    if (out_r == 0u || out_c == 0u) return Error::ok();
+
+    const usize r0 = (shape == ConvShape::Same) ? (p / 2u) : ((shape == ConvShape::Valid) ? (p - 1u) : 0u);
+    const usize c0 = (shape == ConvShape::Same) ? (q / 2u) : ((shape == ConvShape::Valid) ? (q - 1u) : 0u);
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> tmp = Array<T>::uninit(out_r * n, scratch.allocator());
+    const T* a_ptr = a.data();
+    const T* hc = hcol.data();
+    const T* hr = hrow.data();
+    T* t_ptr = tmp.data();
+
+    for (usize cc = 0u; cc < n; ++cc) {
+        T* tcol = t_ptr + cc * out_r;
+        keel::fill_n(tcol, out_r, T{});
+        const T* acol = a_ptr + cc * m;
+        for (usize i = 0u; i < p; ++i) {
+            const T hi = hc[i];
+            if (hi == T{} || i >= out_r + r0) continue;
+            const usize rr_lo = (r0 > i) ? (r0 - i) : 0u;
+            const usize rr_hi = keel::min(m, out_r + r0 - i);
+            if (rr_lo >= rr_hi) continue;
+            const usize dst_off = rr_lo + i - r0;
+            const T* scol = acol + rr_lo;
+            const usize span = rr_hi - rr_lo;
+            for (usize k = 0u; k < span; ++k) {
+                tcol[dst_off + k] += scol[k] * hi;
+            }
+        }
+    }
+
+    T* od = out.data();
+    for (usize oc = 0u; oc < out_c; ++oc) {
+        T* dcol = od + oc * out_r;
+        keel::fill_n(dcol, out_r, T{});
+        for (usize j = 0u; j < q; ++j) {
+            const T hj = hr[j];
+            if (hj == T{} || oc + c0 < j) continue;
+            const usize cc = oc + c0 - j;
+            if (cc >= n) continue;
+            const T* tcol = t_ptr + cc * out_r;
+            for (usize r = 0u; r < out_r; ++r) {
+                dcol[r] += tcol[r] * hj;
+            }
+        }
+    }
+    return Error::ok();
+}
+
+template <typename T>
 Error filter_2d_impl(MatRef<T> h, MatRef<T> x, ConvShape shape, MutMatRef<T> out,
                      Allocator* alloc) {
     const usize p = h.rows(), q = h.cols();
@@ -818,6 +875,16 @@ Error conv_2d_shaped(MatRef<f64> a, MatRef<f64> b, ConvShape shape, MutMatRef<f6
 Error conv_2d_shaped(MatRef<c64> a, MatRef<c64> b, ConvShape shape, MutMatRef<c64> out,
                      Allocator* alloc) {
     return conv_2d_shaped_impl(a, b, shape, out, alloc);
+}
+
+Error conv_2d_separable(ArrayRef<f64> hcol, ArrayRef<f64> hrow, MatRef<f64> a, ConvShape shape,
+                        MutMatRef<f64> out, Allocator* alloc) {
+    return conv_2d_separable_impl(hcol, hrow, a, shape, out, alloc);
+}
+
+Error conv_2d_separable(ArrayRef<c64> hcol, ArrayRef<c64> hrow, MatRef<c64> a, ConvShape shape,
+                        MutMatRef<c64> out, Allocator* alloc) {
+    return conv_2d_separable_impl(hcol, hrow, a, shape, out, alloc);
 }
 
 Error filter_2d(MatRef<f64> h, MatRef<f64> x, ConvShape shape, MutMatRef<f64> out,

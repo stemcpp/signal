@@ -1027,6 +1027,12 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
                                    MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error conv_2d_shaped(MatRef<c64> a, MatRef<c64> b, ConvShape shape,
                                    MutMatRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_2d_separable(ArrayRef<f64> hcol, ArrayRef<f64> hrow, MatRef<f64> a,
+                                      ConvShape shape, MutMatRef<f64> out,
+                                      Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_2d_separable(ArrayRef<c64> hcol, ArrayRef<c64> hrow, MatRef<c64> a,
+                                      ConvShape shape, MutMatRef<c64> out,
+                                      Allocator* alloc = nullptr);
 [[nodiscard]] Error filter_2d(MatRef<f64> h, MatRef<f64> x, ConvShape shape, MutMatRef<f64> out,
                               Allocator* alloc = nullptr);
 [[nodiscard]] Error filter_2d(MatRef<c64> h, MatRef<c64> x, ConvShape shape, MutMatRef<c64> out,
@@ -1102,14 +1108,18 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
 // Chirp Z-Transform via Bluestein convolution: Y[k] = sum_{n=0}^{N-1} x[n] * a^{-n} * w^{n*k}.
 [[nodiscard]] Error czt(ArrayRef<c64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out,
                         Allocator* alloc = nullptr);
+[[nodiscard]] Error czt(ArrayRef<f64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out,
+                        Allocator* alloc = nullptr);
 [[nodiscard]] Error czt_batch(MatRef<c64> x, usize m, c64 w, c64 a, MutMatRef<c64> out,
                               Allocator* alloc = nullptr);
 [[nodiscard]] Error czt_batch(MatRef<f64> x, usize m, c64 w, c64 a, MutMatRef<c64> out,
                               Allocator* alloc = nullptr);
 
-// 2-D column-major Fourier-domain periodic resampling (`axis == 0` along rows, `axis == 1` along cols).
+// 2-D and N-D column-major Fourier-domain periodic resampling along 0-based `axis`.
 [[nodiscard]] Error interpft_2d(MatRef<c64> x, usize n_out, u8 axis, MutMatRef<c64> out,
                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error interpft_nd(ArrayRef<c64> x, ArrayRef<usize> dims_in, usize n_out,
+                                usize axis, MutArrayRef<c64> out, Allocator* alloc = nullptr);
 
 // ============================================================================
 // Multirate Extensions (decimate & resample)

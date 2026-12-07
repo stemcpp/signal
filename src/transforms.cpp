@@ -384,78 +384,151 @@ Error czt(ArrayRef<c64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out, Allocato
                      alloc);
 }
 
+Error czt(ArrayRef<f64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out, Allocator* alloc) {
+    if (m == 0 || out.size() < m) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (x.empty()) {
+        return Error::ok();
+    }
+    return czt_batch(MatRef<f64>(x, x.size(), 1), m, w, a, MutMatRef<c64>(out.slice(0, m), m, 1),
+                     alloc);
+}
+
+Error interpft_nd(ArrayRef<c64> x, ArrayRef<usize> dims_in, usize n_out, usize axis,
+                  MutArrayRef<c64> out, Allocator* alloc) {
+    if (dims_in.empty() || axis >= dims_in.size() || n_out == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    usize inner = 1u;
+    usize outer = 1u;
+    for (usize k = 0u; k < axis; ++k) {
+        if (dims_in[k] != 0u && inner > Limits<usize>::kMax / dims_in[k]) return ErrorCode::InvalidArgument;
+        inner *= dims_in[k];
+    }
+    for (usize k = axis + 1u; k < dims_in.size(); ++k) {
+        if (dims_in[k] != 0u && outer > Limits<usize>::kMax / dims_in[k]) return ErrorCode::InvalidArgument;
+        outer *= dims_in[k];
+    }
+    const usize m_len = dims_in[axis];
+    if (outer != 0u && inner > Limits<usize>::kMax / outer) return ErrorCode::InvalidArgument;
+    const usize rest = inner * outer;
+    if (rest != 0u && m_len > Limits<usize>::kMax / rest) return ErrorCode::InvalidArgument;
+    if (rest != 0u && n_out > Limits<usize>::kMax / rest) return ErrorCode::InvalidArgument;
+    const usize total_in = rest * m_len;
+    const usize total_out = rest * n_out;
+    if (x.size() < total_in || out.size() < total_out) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (total_in == 0u || total_out == 0u) {
+        return Error::ok();
+    }
+    if (m_len == n_out) {
+        keel::copy_n(x.data(), total_in, out.data());
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<usize> dims_out = Array<usize>::uninit(dims_in.size(), scratch.allocator());
+    keel::copy_n(dims_in.data(), dims_in.size(), dims_out.data());
+    dims_out[axis] = n_out;
+
+    auto in_layout = keel::fft::FftBatchLayout::from_col_major(dims_in, axis);
+    auto out_layout = keel::fft::FftBatchLayout::from_col_major(dims_out.as_ref(), axis);
+    if (!in_layout.is_ok() || !out_layout.is_ok()) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    Array<c64> spec_in = Array<c64>::uninit(total_in, scratch.allocator());
+    KEEL_TRY(keel::fft::fft_batch(x.slice(0, total_in), *in_layout,
+                                  keel::fft::FftDirection::Forward,
+                                  keel::fft::FftNormalization::Backward, spec_in.as_mut_ref(),
+                                  scratch.allocator()));
+
+    c64* dst = out.data();
+    keel::fill_n(dst, total_out, c64(0.0, 0.0));
+    const c64* src = spec_in.data();
+    const usize min_len = keel::min(m_len, n_out);
+    const usize half_m = m_len / 2u;
+    const usize pos_end = (m_len + 1u) / 2u;
+
+    for (usize o = 0u; o < outer; ++o) {
+        const c64* s_slab = src + o * inner * m_len;
+        c64* d_slab = dst + o * inner * n_out;
+        if (n_out > m_len) {
+            const usize nyqst = (min_len + 1u) / 2u;
+            const usize neg_len = min_len - nyqst;
+            if (inner == 1u) {
+                keel::copy_n(s_slab, nyqst, d_slab);
+                if (neg_len > 0u) {
+                    keel::copy_n(s_slab + (m_len - neg_len), neg_len, d_slab + (n_out - neg_len));
+                }
+                if ((m_len & 1u) == 0u) {
+                    const c64 h = s_slab[half_m] * 0.5;
+                    d_slab[half_m] = h;
+                    d_slab[n_out - half_m] = h;
+                }
+            } else {
+                for (usize i = 0u; i < nyqst; ++i) {
+                    keel::copy_n(s_slab + i * inner, inner, d_slab + i * inner);
+                }
+                for (usize i = 0u; i < neg_len; ++i) {
+                    keel::copy_n(s_slab + (m_len - neg_len + i) * inner, inner,
+                                 d_slab + (n_out - neg_len + i) * inner);
+                }
+                if ((m_len & 1u) == 0u) {
+                    const c64* sh = s_slab + half_m * inner;
+                    c64* dl = d_slab + half_m * inner;
+                    c64* dr = d_slab + (n_out - half_m) * inner;
+                    for (usize r = 0u; r < inner; ++r) {
+                        const c64 h = sh[r] * 0.5;
+                        dl[r] = h;
+                        dr[r] = h;
+                    }
+                }
+            }
+        } else {
+            auto accum_slice = [&](usize s_bin, usize d_bin, f64 weight) {
+                const c64* sp = s_slab + s_bin * inner;
+                c64* dp = d_slab + d_bin * inner;
+                for (usize r = 0u; r < inner; ++r) {
+                    dp[r] += sp[r] * weight;
+                }
+            };
+            for (usize k = 0u; k < pos_end; ++k) {
+                accum_slice(k, k % n_out, 1.0);
+            }
+            for (usize k = half_m + 1u; k < m_len; ++k) {
+                const usize rem = (m_len - k) % n_out;
+                const usize d_bin = (rem == 0u) ? 0u : (n_out - rem);
+                accum_slice(k, d_bin, 1.0);
+            }
+            if ((m_len & 1u) == 0u) {
+                const usize rem = half_m % n_out;
+                accum_slice(half_m, rem, 0.5);
+                accum_slice(half_m, (rem == 0u) ? 0u : (n_out - rem), 0.5);
+            }
+        }
+    }
+
+    KEEL_TRY(keel::fft::fft_batch(ArrayRef<c64>(dst, total_out), *out_layout,
+                                  keel::fft::FftDirection::Inverse,
+                                  keel::fft::FftNormalization::Backward,
+                                  MutArrayRef<c64>(dst, total_out), scratch.allocator()));
+    const f64 scale = as<f64>(n_out) / as<f64>(m_len);
+    for (usize i = 0u; i < total_out; ++i) dst[i] *= scale;
+    return Error::ok();
+}
+
 Error interpft_2d(MatRef<c64> x, usize n_out, u8 axis, MutMatRef<c64> out, Allocator* alloc) {
     if (axis > 1u || n_out == 0u) return ErrorCode::InvalidArgument;
     const usize r_in = x.rows(), c_in = x.cols();
     const usize r_out = (axis == 0u) ? n_out : r_in;
     const usize c_out = (axis == 0u) ? c_in : n_out;
     if (out.rows() != r_out || out.cols() != c_out) return ErrorCode::InvalidArgument;
-    if (r_in == 0u || c_in == 0u) return Error::ok();
-
-    const usize m_len = (axis == 0u) ? r_in : c_in;
-    if (m_len == n_out) {
-        keel::copy_n(x.data(), r_in * c_in, out.data());
-        return Error::ok();
-    }
-
-    ArenaTemp scratch = keel::get_scratch(alloc);
     const usize dims_in[2] = {r_in, c_in};
-    const usize dims_out[2] = {r_out, c_out};
-    auto in_layout = keel::fft::FftBatchLayout::from_col_major(ArrayRef<usize>(dims_in, 2), axis);
-    auto out_layout = keel::fft::FftBatchLayout::from_col_major(ArrayRef<usize>(dims_out, 2), axis);
-    if (!in_layout.is_ok() || !out_layout.is_ok()) return ErrorCode::InvalidArgument;
-
-    Array<c64> spec_in(r_in * c_in, c64(0.0, 0.0), scratch.allocator());
-    KEEL_TRY(keel::fft::fft_batch(ArrayRef<c64>(x.data(), r_in * c_in), *in_layout,
-                                  keel::fft::FftDirection::Forward,
-                                  keel::fft::FftNormalization::Backward, spec_in.as_mut_ref(),
-                                  scratch.allocator()));
-
-    c64* dst = out.data();
-    keel::fill_n(dst, r_out * c_out, c64(0.0, 0.0));
-    const c64* src = spec_in.data();
-    const usize half = m_len / 2u;
-    const usize back_len = m_len - half - 1u;
-
-    if (axis == 0u) {
-        for (usize c = 0u; c < c_in; ++c) {
-            const usize src_col = c * m_len;
-            const usize dst_col = c * n_out;
-            for (usize i = 0u; i <= half && i < n_out; ++i) dst[dst_col + i] = src[src_col + i];
-            for (usize i = 0u; i < back_len; ++i) {
-                if (n_out - back_len + i < n_out) {
-                    dst[dst_col + n_out - back_len + i] = src[src_col + half + 1u + i];
-                }
-            }
-            if ((m_len & 1u) == 0u && n_out > m_len) {
-                dst[dst_col + half] = src[src_col + half] * 0.5;
-                if (n_out - half < n_out) dst[dst_col + n_out - half] = src[src_col + half] * 0.5;
-            }
-        }
-    } else {
-        for (usize r = 0u; r < r_in; ++r) {
-            for (usize i = 0u; i <= half && i < n_out; ++i) dst[i * r_in + r] = src[i * r_in + r];
-            for (usize i = 0u; i < back_len; ++i) {
-                if (n_out - back_len + i < n_out) {
-                    dst[(n_out - back_len + i) * r_in + r] = src[(half + 1u + i) * r_in + r];
-                }
-            }
-            if ((m_len & 1u) == 0u && n_out > m_len) {
-                dst[half * r_in + r] = src[half * r_in + r] * 0.5;
-                if (n_out - half < n_out) {
-                    dst[(n_out - half) * r_in + r] = src[half * r_in + r] * 0.5;
-                }
-            }
-        }
-    }
-
-    KEEL_TRY(keel::fft::fft_batch(ArrayRef<c64>(dst, r_out * c_out), *out_layout,
-                                  keel::fft::FftDirection::Inverse,
-                                  keel::fft::FftNormalization::Backward,
-                                  MutArrayRef<c64>(dst, r_out * c_out), scratch.allocator()));
-    const f64 scale = as<f64>(n_out) / as<f64>(m_len);
-    for (usize i = 0u; i < r_out * c_out; ++i) dst[i] *= scale;
-    return Error::ok();
+    return interpft_nd(ArrayRef<c64>(x.data(), r_in * c_in), ArrayRef<usize>(dims_in, 2u),
+                       n_out, axis, MutArrayRef<c64>(out.data(), r_out * c_out), alloc);
 }
 
 } // namespace stem::signal
