@@ -384,4 +384,78 @@ Error czt(ArrayRef<c64> x, usize m, c64 w, c64 a, MutArrayRef<c64> out, Allocato
                      alloc);
 }
 
+Error interpft_2d(MatRef<c64> x, usize n_out, u8 axis, MutMatRef<c64> out, Allocator* alloc) {
+    if (axis > 1u || n_out == 0u) return ErrorCode::InvalidArgument;
+    const usize r_in = x.rows(), c_in = x.cols();
+    const usize r_out = (axis == 0u) ? n_out : r_in;
+    const usize c_out = (axis == 0u) ? c_in : n_out;
+    if (out.rows() != r_out || out.cols() != c_out) return ErrorCode::InvalidArgument;
+    if (r_in == 0u || c_in == 0u) return Error::ok();
+
+    const usize m_len = (axis == 0u) ? r_in : c_in;
+    if (m_len == n_out) {
+        keel::copy_n(x.data(), r_in * c_in, out.data());
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const usize dims_in[2] = {r_in, c_in};
+    const usize dims_out[2] = {r_out, c_out};
+    auto in_layout = keel::fft::FftBatchLayout::from_col_major(ArrayRef<usize>(dims_in, 2), axis);
+    auto out_layout = keel::fft::FftBatchLayout::from_col_major(ArrayRef<usize>(dims_out, 2), axis);
+    if (!in_layout.is_ok() || !out_layout.is_ok()) return ErrorCode::InvalidArgument;
+
+    Array<c64> spec_in(r_in * c_in, c64(0.0, 0.0), scratch.allocator());
+    KEEL_TRY(keel::fft::fft_batch(ArrayRef<c64>(x.data(), r_in * c_in), *in_layout,
+                                  keel::fft::FftDirection::Forward,
+                                  keel::fft::FftNormalization::Backward, spec_in.as_mut_ref(),
+                                  scratch.allocator()));
+
+    c64* dst = out.data();
+    keel::fill_n(dst, r_out * c_out, c64(0.0, 0.0));
+    const c64* src = spec_in.data();
+    const usize half = m_len / 2u;
+    const usize back_len = m_len - half - 1u;
+
+    if (axis == 0u) {
+        for (usize c = 0u; c < c_in; ++c) {
+            const usize src_col = c * m_len;
+            const usize dst_col = c * n_out;
+            for (usize i = 0u; i <= half && i < n_out; ++i) dst[dst_col + i] = src[src_col + i];
+            for (usize i = 0u; i < back_len; ++i) {
+                if (n_out - back_len + i < n_out) {
+                    dst[dst_col + n_out - back_len + i] = src[src_col + half + 1u + i];
+                }
+            }
+            if ((m_len & 1u) == 0u && n_out > m_len) {
+                dst[dst_col + half] = src[src_col + half] * 0.5;
+                if (n_out - half < n_out) dst[dst_col + n_out - half] = src[src_col + half] * 0.5;
+            }
+        }
+    } else {
+        for (usize r = 0u; r < r_in; ++r) {
+            for (usize i = 0u; i <= half && i < n_out; ++i) dst[i * r_in + r] = src[i * r_in + r];
+            for (usize i = 0u; i < back_len; ++i) {
+                if (n_out - back_len + i < n_out) {
+                    dst[(n_out - back_len + i) * r_in + r] = src[(half + 1u + i) * r_in + r];
+                }
+            }
+            if ((m_len & 1u) == 0u && n_out > m_len) {
+                dst[half * r_in + r] = src[half * r_in + r] * 0.5;
+                if (n_out - half < n_out) {
+                    dst[(n_out - half) * r_in + r] = src[half * r_in + r] * 0.5;
+                }
+            }
+        }
+    }
+
+    KEEL_TRY(keel::fft::fft_batch(ArrayRef<c64>(dst, r_out * c_out), *out_layout,
+                                  keel::fft::FftDirection::Inverse,
+                                  keel::fft::FftNormalization::Backward,
+                                  MutArrayRef<c64>(dst, r_out * c_out), scratch.allocator()));
+    const f64 scale = as<f64>(n_out) / as<f64>(m_len);
+    for (usize i = 0u; i < r_out * c_out; ++i) dst[i] *= scale;
+    return Error::ok();
+}
+
 } // namespace stem::signal

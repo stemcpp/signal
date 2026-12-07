@@ -585,4 +585,317 @@ Result<i64> finddelay(ArrayRef<f64> x, ArrayRef<f64> y, i64 max_lag, Allocator* 
     return -best_lag;
 }
 
+namespace {
+
+template <typename T>
+Error conv_1d_shaped_impl(ArrayRef<T> a, ArrayRef<T> b, ConvShape shape, MutArrayRef<T> out,
+                          Allocator* alloc) {
+    const usize na = a.size();
+    const usize nb = b.size();
+    const usize out_len = conv_1d_shaped_len(na, nb, shape);
+    if (out.size() < out_len) return ErrorCode::InvalidArgument;
+    if (out_len == 0u) return Error::ok();
+    const usize nfull = na + nb - 1u;
+    if (shape == ConvShape::Full) {
+        return conv_1d_auto(a, b, out, alloc);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> full(nfull, T{}, scratch.allocator());
+    KEEL_TRY(conv_1d_auto(a, b, full.as_mut_ref(), scratch.allocator()));
+    usize start = 0u;
+    if (shape == ConvShape::Same) {
+        start = nb / 2u;
+    } else if (shape == ConvShape::Valid) {
+        start = keel::min(na, nb) - 1u;
+    }
+    keel::copy_n(full.data() + start, out_len, out.data());
+    return Error::ok();
+}
+
+template <typename T>
+Error conv_2d_shaped_impl(MatRef<T> a, MatRef<T> b, ConvShape shape, MutMatRef<T> out,
+                          Allocator* alloc) {
+    const usize m = a.rows(), n = a.cols();
+    const usize p = b.rows(), q = b.cols();
+    usize out_r = 0u, out_c = 0u;
+    conv_2d_shaped_dims(m, n, p, q, shape, out_r, out_c);
+    if (out.rows() != out_r || out.cols() != out_c) return ErrorCode::InvalidArgument;
+    if (out_r == 0u || out_c == 0u) return Error::ok();
+
+    const usize full_r = m + p - 1u;
+    const usize full_c = n + q - 1u;
+    const T* a_ptr = a.data();
+    const T* b_ptr = b.data();
+
+    auto run_full = [&](T* full_ptr) {
+        keel::fill_n(full_ptr, full_r * full_c, T{});
+        for (usize j = 0u; j < q; ++j) {
+            for (usize i = 0u; i < p; ++i) {
+                const T bij = b_ptr[j * p + i];
+                if (bij == T{}) continue;
+                for (usize cc = 0u; cc < n; ++cc) {
+                    T* dcol = full_ptr + (j + cc) * full_r + i;
+                    const T* scol = a_ptr + cc * m;
+                    for (usize rr = 0u; rr < m; ++rr) {
+                        dcol[rr] += scol[rr] * bij;
+                    }
+                }
+            }
+        }
+    };
+
+    if (shape == ConvShape::Full) {
+        run_full(out.data());
+        return Error::ok();
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> full(full_r * full_c, T{}, scratch.allocator());
+    run_full(full.data());
+    const usize r0 = (shape == ConvShape::Same) ? (p / 2u) : (p - 1u);
+    const usize c0 = (shape == ConvShape::Same) ? (q / 2u) : (q - 1u);
+    T* od = out.data();
+    for (usize cc = 0u; cc < out_c; ++cc) {
+        const T* scol = full.data() + (cc + c0) * full_r + r0;
+        T* dcol = od + cc * out_r;
+        keel::copy_n(scol, out_r, dcol);
+    }
+    return Error::ok();
+}
+
+template <typename T>
+Error filter_2d_impl(MatRef<T> h, MatRef<T> x, ConvShape shape, MutMatRef<T> out,
+                     Allocator* alloc) {
+    const usize p = h.rows(), q = h.cols();
+    if (p == 0u || q == 0u || x.empty()) return conv_2d_shaped_impl(x, h, shape, out, alloc);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> hf(p * q, T{}, scratch.allocator());
+    const T* src = h.data();
+    for (usize j = 0u; j < q; ++j) {
+        for (usize i = 0u; i < p; ++i) {
+            hf[j * p + i] = src[(q - 1u - j) * p + (p - 1u - i)];
+        }
+    }
+    return conv_2d_shaped_impl(x, MatRef<T>(hf.as_ref(), p, q), shape, out, scratch.allocator());
+}
+
+template <typename Elem>
+Error conv_3d_shaped_impl(VolRef<Elem> a, VolRef<Elem> b, ConvShape shape,
+                          MutVolRef<Elem> out) noexcept {
+    const usize M = a.extent(0), N = a.extent(1), Mp = a.extent(2);
+    const usize P = b.extent(0), Q = b.extent(1), Pp = b.extent(2);
+    usize dstR = 0u, dstC = 0u, dstP = 0u;
+    conv_3d_shaped_dims(M, N, Mp, P, Q, Pp, shape, dstR, dstC, dstP);
+    if (out.extent(0) != dstR || out.extent(1) != dstC || out.extent(2) != dstP) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (dstR == 0u || dstC == 0u || dstP == 0u) return Error::ok();
+
+    usize offR = 0u, offC = 0u, offP = 0u;
+    if (shape == ConvShape::Same) {
+        offR = P / 2u; offC = Q / 2u; offP = Pp / 2u;
+    } else if (shape == ConvShape::Valid) {
+        offR = P - 1u; offC = Q - 1u; offP = Pp - 1u;
+    }
+
+    Elem* out_ptr = out.data();
+    const Elem* Ad = a.data();
+    const Elem* Bd = b.data();
+    const usize pageStrideOut = dstR * dstC;
+    const usize pageStrideA = M * N;
+    const usize pageStrideB = P * Q;
+
+    for (usize op = 0u; op < dstP; ++op) {
+        Elem* dstPage = out_ptr + op * pageStrideOut;
+        const usize fp = op + offP;
+        const usize bpMin = (fp >= Mp) ? (fp - Mp + 1u) : 0u;
+        const usize bpMax = keel::min(fp + 1u, Pp);
+        for (usize oc = 0u; oc < dstC; ++oc) {
+            Elem* dstCol = dstPage + oc * dstR;
+            keel::fill_n(dstCol, dstR, Elem{0});
+            const usize fc = oc + offC;
+            const usize bjMin = (fc >= N) ? (fc - N + 1u) : 0u;
+            const usize bjMax = keel::min(fc + 1u, Q);
+            for (usize bp = bpMin; bp < bpMax; ++bp) {
+                const Elem* aPage = Ad + (fp - bp) * pageStrideA;
+                const Elem* bPage = Bd + bp * pageStrideB;
+                for (usize bj = bjMin; bj < bjMax; ++bj) {
+                    const Elem* aCol = aPage + (fc - bj) * M;
+                    const Elem* bCol = bPage + bj * P;
+                    for (usize bi = 0u; bi < P; ++bi) {
+                        const Elem bv = bCol[bi];
+                        if (bv == Elem{0}) continue;
+                        const usize orMin = (bi > offR) ? (bi - offR) : 0u;
+                        const usize orMax = (M + bi > offR) ? keel::min(dstR, M + bi - offR) : 0u;
+                        if (orMin >= orMax) continue;
+                        const usize lenR = orMax - orMin;
+                        const Elem* srcPtr = aCol + (orMin + offR - bi);
+                        Elem* dstPtr = dstCol + orMin;
+                        for (usize k = 0u; k < lenR; ++k) {
+                            dstPtr[k] += srcPtr[k] * bv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error conv_1d_shaped(ArrayRef<f64> a, ArrayRef<f64> b, ConvShape shape, MutArrayRef<f64> out,
+                     Allocator* alloc) {
+    return conv_1d_shaped_impl(a, b, shape, out, alloc);
+}
+
+Error conv_1d_shaped(ArrayRef<c64> a, ArrayRef<c64> b, ConvShape shape, MutArrayRef<c64> out,
+                     Allocator* alloc) {
+    return conv_1d_shaped_impl(a, b, shape, out, alloc);
+}
+
+Error conv_2d_shaped(MatRef<f64> a, MatRef<f64> b, ConvShape shape, MutMatRef<f64> out,
+                     Allocator* alloc) {
+    return conv_2d_shaped_impl(a, b, shape, out, alloc);
+}
+
+Error conv_2d_shaped(MatRef<c64> a, MatRef<c64> b, ConvShape shape, MutMatRef<c64> out,
+                     Allocator* alloc) {
+    return conv_2d_shaped_impl(a, b, shape, out, alloc);
+}
+
+Error filter_2d(MatRef<f64> h, MatRef<f64> x, ConvShape shape, MutMatRef<f64> out,
+                Allocator* alloc) {
+    return filter_2d_impl(h, x, shape, out, alloc);
+}
+
+Error filter_2d(MatRef<c64> h, MatRef<c64> x, ConvShape shape, MutMatRef<c64> out,
+                Allocator* alloc) {
+    return filter_2d_impl(h, x, shape, out, alloc);
+}
+
+Error conv_3d_shaped(VolRef<f64> a, VolRef<f64> b, ConvShape shape, MutVolRef<f64> out) noexcept {
+    return conv_3d_shaped_impl(a, b, shape, out);
+}
+
+Error conv_3d_shaped(VolRef<f32> a, VolRef<f32> b, ConvShape shape, MutVolRef<f32> out) noexcept {
+    return conv_3d_shaped_impl(a, b, shape, out);
+}
+
+Error conv_nd_shaped(ArrayRef<f64> a, ArrayRef<usize> sa, ArrayRef<f64> b, ArrayRef<usize> sb,
+                     ConvShape shape, MutArrayRef<f64> out, Allocator* alloc) {
+    const usize ndu = sa.size();
+    if (ndu == 0u || sb.size() != ndu) return ErrorCode::InvalidArgument;
+    if (ndu == 1u) return conv_1d_shaped(a, b, shape, out, alloc);
+    if (ndu == 2u) {
+        usize outR = 0u, outC = 0u;
+        conv_2d_shaped_dims(sa[0], sa[1], sb[0], sb[1], shape, outR, outC);
+        return conv_2d_shaped(MatRef<f64>(a, sa[0], sa[1]), MatRef<f64>(b, sb[0], sb[1]), shape,
+                              MutMatRef<f64>(out, outR, outC), alloc);
+    }
+    if (ndu == 3u) {
+        usize outR = 0u, outC = 0u, outP = 0u;
+        conv_3d_shaped_dims(sa[0], sa[1], sa[2], sb[0], sb[1], sb[2], shape, outR, outC, outP);
+        return conv_3d_shaped(VolRef<f64>(a, sa[0], sa[1], sa[2]),
+                              VolRef<f64>(b, sb[0], sb[1], sb[2]), shape,
+                              MutVolRef<f64>(out, outR, outC, outP));
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<usize> sout(ndu, 1u, scratch.allocator());
+    Array<usize> off(ndu, 0u, scratch.allocator());
+    usize totalOut = 1u;
+    for (usize d = 0u; d < ndu; ++d) {
+        if (sa[d] == 0u || sb[d] == 0u) return Error::ok();
+        if (shape == ConvShape::Full) {
+            sout[d] = sa[d] + sb[d] - 1u;
+            off[d] = 0u;
+        } else if (shape == ConvShape::Same) {
+            sout[d] = sa[d];
+            off[d] = sb[d] / 2u;
+        } else {
+            if (sa[d] < sb[d]) return Error::ok();
+            sout[d] = sa[d] - sb[d] + 1u;
+            off[d] = sb[d] - 1u;
+        }
+        totalOut *= sout[d];
+    }
+    if (out.size() < totalOut) return ErrorCode::InvalidArgument;
+
+    Array<usize> strideA(ndu, 1u, scratch.allocator());
+    for (usize d = 1u; d < ndu; ++d) strideA[d] = strideA[d - 1u] * sa[d - 1u];
+
+    struct KernelTap {
+        usize bi;
+        f64 bv;
+        usize coordOffset;
+    };
+    const usize nb = b.size();
+    Array<KernelTap> taps(scratch.allocator());
+    taps.reserve(nb);
+    Array<usize> tapCoords(nb * (ndu - 1u), 0u, scratch.allocator());
+    usize tapIdx = 0u;
+    for (usize ib = 0u; ib < nb; ++ib) {
+        const f64 bv = b[ib];
+        if (bv == 0.0) continue;
+        usize tmpB = ib;
+        const usize bi = tmpB % sb[0];
+        tmpB /= sb[0];
+        const usize cBase = tapIdx * (ndu - 1u);
+        for (usize d = 1u; d < ndu; ++d) {
+            tapCoords[cBase + (d - 1u)] = tmpB % sb[d];
+            tmpB /= sb[d];
+        }
+        taps.push_back(KernelTap{bi, bv, cBase});
+        ++tapIdx;
+    }
+
+    f64* dst = out.data();
+    const f64* Ad = a.data();
+    const usize dstR = sout[0];
+    const usize M0 = sa[0];
+    const usize offR = off[0];
+    const usize nCols = totalOut / dstR;
+    const usize nTaps = taps.size();
+    Array<usize> fullOuter(ndu, 0u, scratch.allocator());
+
+    for (usize col = 0u; col < nCols; ++col) {
+        f64* dstCol = dst + col * dstR;
+        keel::fill_n(dstCol, dstR, 0.0);
+        usize tmp = col;
+        for (usize d = 1u; d < ndu; ++d) {
+            const usize oc = tmp % sout[d];
+            tmp /= sout[d];
+            fullOuter[d] = oc + off[d];
+        }
+        for (usize t = 0u; t < nTaps; ++t) {
+            const KernelTap& tap = taps[t];
+            const usize* bc = tapCoords.data() + tap.coordOffset;
+            bool inBounds = true;
+            usize aBase = 0u;
+            for (usize d = 1u; d < ndu; ++d) {
+                const usize fd = fullOuter[d];
+                const usize bd = bc[d - 1u];
+                if (fd < bd || fd - bd >= sa[d]) {
+                    inBounds = false;
+                    break;
+                }
+                aBase += (fd - bd) * strideA[d];
+            }
+            if (!inBounds) continue;
+            const usize bi = tap.bi;
+            const usize orMin = (bi > offR) ? (bi - offR) : 0u;
+            const usize orMax = (M0 + bi > offR) ? keel::min(dstR, M0 + bi - offR) : 0u;
+            if (orMin >= orMax) continue;
+            const usize lenR = orMax - orMin;
+            const f64* srcCol = Ad + aBase + (orMin + offR - bi);
+            f64* dstSlice = dstCol + orMin;
+            const f64 bv = tap.bv;
+            for (usize k = 0u; k < lenR; ++k) {
+                dstSlice[k] += srcCol[k] * bv;
+            }
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::signal

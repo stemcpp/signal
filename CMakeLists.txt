@@ -61,7 +61,7 @@ if(NOT TARGET keel::fft)
     FetchContent_Declare(
         keel_fft
         GIT_REPOSITORY https://github.com/keelcpp/fft.git
-        GIT_TAG        b0717f8e72b955f9b1a5005278e88e96e6145743
+        GIT_TAG        f4875864b6bf0589da025be3d5bf5ae9f1915f81
     )
     FetchContent_MakeAvailable(keel_fft)
 endif()

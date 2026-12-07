@@ -31,6 +31,7 @@ using keel::Limits;
 using keel::MatRef;
 using keel::MutArrayRef;
 using keel::MutMatRef;
+using keel::MutVolRef;
 using keel::Optional;
 using keel::Result;
 using keel::StaticArray;
@@ -38,6 +39,7 @@ using keel::u8;
 using keel::u32;
 using keel::u64;
 using keel::usize;
+using keel::VolRef;
 
 struct BiquadState {
     f64 s1 = 0.0;
@@ -221,6 +223,18 @@ struct SosResultF32;
 [[nodiscard]] Error filter_df2t(ArrayRef<c32> b, ArrayRef<c32> a, ArrayRef<c32> x,
                                 ArrayRef<c32> zi, MutArrayRef<c32> y, MutArrayRef<c32> zf = {},
                                 Allocator* alloc = nullptr);
+
+// Multi-signal batch DF2T IIR filter: normalizes `b` and `a` by `a[0]` (`ErrorCode::Singular` if `a[0] == 0`),
+// processes `n_sig` contiguous signals of length `sig_len`, broadcasting `zi` (`state_len`) or stepping per-signal
+// (`state_len * n_sig`), and populates `zf` (`state_len * max(n_sig, 1)`).
+[[nodiscard]] Error filter_df2t_batch(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x,
+                                      usize sig_len, usize n_sig, ArrayRef<f64> zi,
+                                      MutArrayRef<f64> y, MutArrayRef<f64> zf = {},
+                                      Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t_batch(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x,
+                                      usize sig_len, usize n_sig, ArrayRef<c64> zi,
+                                      MutArrayRef<c64> y, MutArrayRef<c64> zf = {},
+                                      Allocator* alloc = nullptr);
 
 // Single biquad section DF2T recurrence with zero initial state (`y.size() >= x.size()`).
 [[nodiscard]] Error biquad_df2t(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2, ArrayRef<f64> x,
@@ -927,6 +941,64 @@ struct DeconvResult {
     return (n_max > 0) ? (2 * n_max - 1) : 0;
 }
 
+enum class ConvShape : u8 {
+    Full = 0,
+    Same,
+    Valid,
+};
+
+[[nodiscard]] constexpr usize conv_1d_shaped_len(usize na, usize nb, ConvShape shape) noexcept {
+    if (na == 0u || nb == 0u) return 0u;
+    if (shape == ConvShape::Same) return na;
+    if (shape == ConvShape::Valid) return (na >= nb) ? (na - nb + 1u) : (nb - na + 1u);
+    return na + nb - 1u;
+}
+
+constexpr void conv_2d_shaped_dims(usize m, usize n, usize p, usize q, ConvShape shape,
+                                   usize& out_r, usize& out_c) noexcept {
+    if (m == 0u || n == 0u || p == 0u || q == 0u) {
+        out_r = 0u;
+        out_c = 0u;
+        return;
+    }
+    if (shape == ConvShape::Same) {
+        out_r = m;
+        out_c = n;
+    } else if (shape == ConvShape::Valid) {
+        out_r = (m >= p) ? (m - p + 1u) : 0u;
+        out_c = (n >= q) ? (n - q + 1u) : 0u;
+    } else {
+        out_r = m + p - 1u;
+        out_c = n + q - 1u;
+    }
+}
+
+constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q, usize pp,
+                                   ConvShape shape, usize& out_r, usize& out_c,
+                                   usize& out_p) noexcept {
+    if (m == 0u || n == 0u || mp == 0u || p == 0u || q == 0u || pp == 0u) {
+        out_r = out_c = out_p = 0u;
+        return;
+    }
+    if (shape == ConvShape::Same) {
+        out_r = m;
+        out_c = n;
+        out_p = mp;
+    } else if (shape == ConvShape::Valid) {
+        if (m < p || n < q || mp < pp) {
+            out_r = out_c = out_p = 0u;
+        } else {
+            out_r = m - p + 1u;
+            out_c = n - q + 1u;
+            out_p = mp - pp + 1u;
+        }
+    } else {
+        out_r = m + p - 1u;
+        out_c = n + q - 1u;
+        out_p = mp + pp - 1u;
+    }
+}
+
 // Automatic direct/FFT 1-D linear convolution (`out.size() >= a.size() + b.size() - 1`).
 [[nodiscard]] Error conv_1d_auto(ArrayRef<f64> a, ArrayRef<f64> b, MutArrayRef<f64> out,
                                  Allocator* alloc = nullptr);
@@ -936,6 +1008,27 @@ struct DeconvResult {
                                  Allocator* alloc = nullptr);
 [[nodiscard]] Error conv_1d_auto(ArrayRef<c32> a, ArrayRef<c32> b, MutArrayRef<c32> out,
                                  Allocator* alloc = nullptr);
+
+// Shaped 1-D / 2-D / 3-D / N-D linear convolution & 2-D correlation (`filter2`).
+[[nodiscard]] Error conv_1d_shaped(ArrayRef<f64> a, ArrayRef<f64> b, ConvShape shape,
+                                   MutArrayRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_1d_shaped(ArrayRef<c64> a, ArrayRef<c64> b, ConvShape shape,
+                                   MutArrayRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_2d_shaped(MatRef<f64> a, MatRef<f64> b, ConvShape shape,
+                                   MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_2d_shaped(MatRef<c64> a, MatRef<c64> b, ConvShape shape,
+                                   MutMatRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_2d(MatRef<f64> h, MatRef<f64> x, ConvShape shape, MutMatRef<f64> out,
+                              Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_2d(MatRef<c64> h, MatRef<c64> x, ConvShape shape, MutMatRef<c64> out,
+                              Allocator* alloc = nullptr);
+[[nodiscard]] Error conv_3d_shaped(VolRef<f64> a, VolRef<f64> b, ConvShape shape,
+                                   MutVolRef<f64> out) noexcept;
+[[nodiscard]] Error conv_3d_shaped(VolRef<f32> a, VolRef<f32> b, ConvShape shape,
+                                   MutVolRef<f32> out) noexcept;
+[[nodiscard]] Error conv_nd_shaped(ArrayRef<f64> a, ArrayRef<usize> sa, ArrayRef<f64> b,
+                                   ArrayRef<usize> sb, ConvShape shape, MutArrayRef<f64> out,
+                                   Allocator* alloc = nullptr);
 
 // Modulo-n circular convolution (`n == 0` uses linear length `x.size() + y.size() - 1`).
 [[nodiscard]] Error cconv(ArrayRef<f64> x, ArrayRef<f64> y, usize n, MutArrayRef<f64> out,
@@ -993,6 +1086,10 @@ struct DeconvResult {
                               Allocator* alloc = nullptr);
 [[nodiscard]] Error czt_batch(MatRef<f64> x, usize m, c64 w, c64 a, MutMatRef<c64> out,
                               Allocator* alloc = nullptr);
+
+// 2-D column-major Fourier-domain periodic resampling (`axis == 0` along rows, `axis == 1` along cols).
+[[nodiscard]] Error interpft_2d(MatRef<c64> x, usize n_out, u8 axis, MutMatRef<c64> out,
+                                Allocator* alloc = nullptr);
 
 // ============================================================================
 // Multirate Extensions (decimate & resample)

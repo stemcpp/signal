@@ -1,6 +1,7 @@
 #include "stem/signal.h"
 #include "signal_internal.h"
 
+#include "keel/algo.h"
 #include "keel/arena.h"
 #include "keel/array.h"
 #include "keel/math.h"
@@ -1273,6 +1274,71 @@ Error polystab(ArrayRef<c64> a, MutArrayRef<c64> out, Allocator* alloc) {
         out[k_lead + k] = monic[k] * gain;
     }
     return Error::ok();
+}
+
+namespace {
+
+template <typename T>
+Error filter_df2t_batch_impl(ArrayRef<T> b, ArrayRef<T> a, ArrayRef<T> x, usize sig_len,
+                             usize n_sig, ArrayRef<T> zi, MutArrayRef<T> y, MutArrayRef<T> zf,
+                             Allocator* alloc) {
+    if (b.empty() || a.empty()) return ErrorCode::InvalidArgument;
+    if (a[0] == zero_val<T>()) return ErrorCode::Singular;
+    const usize nb = b.size();
+    const usize na = a.size();
+    const usize state_len = keel::max(nb, na) - 1u;
+    const usize zf_cols = (n_sig > 0u) ? n_sig : 1u;
+    if (!zf.empty()) {
+        keel::fill_n(zf.data(), keel::min(zf.size(), state_len * zf_cols), zero_val<T>());
+    }
+    if (n_sig == 0u || sig_len == 0u) {
+        if (!zi.empty() && !zf.empty() && state_len > 0u) {
+            const usize cnt = keel::min(state_len, keel::min(zi.size(), zf.size()));
+            keel::copy_n(zi.data(), cnt, zf.data());
+        }
+        return Error::ok();
+    }
+    if (x.size() < sig_len * n_sig || y.size() < sig_len * n_sig) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> bn(nb, scratch.allocator());
+    Array<T> an(na, scratch.allocator());
+    const T inv_a0 = one_val<T>() / a[0];
+    for (usize i = 0u; i < nb; ++i) bn[i] = b[i] * inv_a0;
+    for (usize i = 0u; i < na; ++i) an[i] = a[i] * inv_a0;
+    an[0] = one_val<T>();
+
+    const bool has_zi = !zi.empty();
+    const bool zi_per_sig = has_zi && state_len > 0u && n_sig > 1u && zi.size() == state_len * n_sig;
+    for (usize s = 0u; s < n_sig; ++s) {
+        ArrayRef<T> zi_run{};
+        if (has_zi) {
+            zi_run = zi_per_sig ? zi.slice(s * state_len, state_len) : zi;
+        }
+        MutArrayRef<T> zf_run{};
+        if (!zf.empty() && state_len > 0u && (s + 1u) * state_len <= zf.size()) {
+            zf_run = zf.slice(s * state_len, state_len);
+        }
+        KEEL_TRY(filter_df2t(bn.as_ref(), an.as_ref(), x.slice(s * sig_len, sig_len), zi_run,
+                             y.slice(s * sig_len, sig_len), zf_run, scratch.allocator()));
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error filter_df2t_batch(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x, usize sig_len,
+                        usize n_sig, ArrayRef<f64> zi, MutArrayRef<f64> y, MutArrayRef<f64> zf,
+                        Allocator* alloc) {
+    return filter_df2t_batch_impl(b, a, x, sig_len, n_sig, zi, y, zf, alloc);
+}
+
+Error filter_df2t_batch(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x, usize sig_len,
+                        usize n_sig, ArrayRef<c64> zi, MutArrayRef<c64> y, MutArrayRef<c64> zf,
+                        Allocator* alloc) {
+    return filter_df2t_batch_impl(b, a, x, sig_len, n_sig, zi, y, zf, alloc);
 }
 
 } // namespace stem::signal
