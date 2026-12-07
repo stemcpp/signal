@@ -905,6 +905,34 @@ Error conv_3d_shaped(VolRef<f32> a, VolRef<f32> b, ConvShape shape, MutVolRef<f3
     return conv_3d_shaped_impl(a, b, shape, out);
 }
 
+Error conv_nd_output_shape(ArrayRef<usize> sa, ArrayRef<usize> sb, ConvShape shape,
+                           MutArrayRef<usize> out, bool* out_empty) noexcept {
+    const usize ndu = sa.size();
+    if (ndu == 0u || sb.size() != ndu || out.size() != ndu) return ErrorCode::InvalidArgument;
+    bool empty = false;
+    for (usize d = 0u; d < ndu; ++d) {
+        if (sa[d] == 0u || sb[d] == 0u) {
+            out[d] = 0u;
+            empty = true;
+            continue;
+        }
+        if (shape == ConvShape::Full) {
+            out[d] = sa[d] + sb[d] - 1u;
+        } else if (shape == ConvShape::Same) {
+            out[d] = sa[d];
+        } else {
+            if (sa[d] < sb[d]) {
+                out[d] = 0u;
+                empty = true;
+            } else {
+                out[d] = sa[d] - sb[d] + 1u;
+            }
+        }
+    }
+    if (out_empty) *out_empty = empty;
+    return Error::ok();
+}
+
 Error conv_nd_shaped(ArrayRef<f64> a, ArrayRef<usize> sa, ArrayRef<f64> b, ArrayRef<usize> sb,
                      ConvShape shape, MutArrayRef<f64> out, Allocator* alloc) {
     const usize ndu = sa.size();
@@ -926,19 +954,16 @@ Error conv_nd_shaped(ArrayRef<f64> a, ArrayRef<usize> sa, ArrayRef<f64> b, Array
 
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<usize> sout(ndu, 1u, scratch.allocator());
+    bool is_empty = false;
+    KEEL_TRY(conv_nd_output_shape(sa, sb, shape, sout.as_mut_ref(), &is_empty));
+    if (is_empty) return Error::ok();
+
     Array<usize> off(ndu, 0u, scratch.allocator());
     usize totalOut = 1u;
     for (usize d = 0u; d < ndu; ++d) {
-        if (sa[d] == 0u || sb[d] == 0u) return Error::ok();
-        if (shape == ConvShape::Full) {
-            sout[d] = sa[d] + sb[d] - 1u;
-            off[d] = 0u;
-        } else if (shape == ConvShape::Same) {
-            sout[d] = sa[d];
+        if (shape == ConvShape::Same) {
             off[d] = sb[d] / 2u;
-        } else {
-            if (sa[d] < sb[d]) return Error::ok();
-            sout[d] = sa[d] - sb[d] + 1u;
+        } else if (shape == ConvShape::Valid) {
             off[d] = sb[d] - 1u;
         }
         totalOut *= sout[d];

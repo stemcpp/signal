@@ -1041,6 +1041,9 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
                                    MutVolRef<f64> out) noexcept;
 [[nodiscard]] Error conv_3d_shaped(VolRef<f32> a, VolRef<f32> b, ConvShape shape,
                                    MutVolRef<f32> out) noexcept;
+[[nodiscard]] Error conv_nd_output_shape(ArrayRef<usize> sa, ArrayRef<usize> sb,
+                                         ConvShape shape, MutArrayRef<usize> out,
+                                         bool* out_empty = nullptr) noexcept;
 [[nodiscard]] Error conv_nd_shaped(ArrayRef<f64> a, ArrayRef<usize> sa, ArrayRef<f64> b,
                                    ArrayRef<usize> sb, ConvShape shape, MutArrayRef<f64> out,
                                    Allocator* alloc = nullptr);

@@ -2949,6 +2949,15 @@ void test_phase2_streaming_dsp() {
         auto sf_full = sig::sfdr_full_time(sig_env.as_ref(), 1000.0);
         CHECK(sf_full.is_ok());
         CHECK(keel::is_finite(sf_full->spur_freq));
+
+        const usize sa4[4] = {2u, 3u, 4u, 2u};
+        const usize sb4[4] = {1u, 2u, 5u, 2u};
+        usize out4[4]{};
+        bool is_empty = false;
+        CHECK(sig::conv_nd_output_shape(sa4, sb4, sig::ConvShape::Full, out4, &is_empty).is_ok());
+        CHECK(!is_empty && out4[0] == 2u && out4[1] == 4u && out4[2] == 8u && out4[3] == 3u);
+        CHECK(sig::conv_nd_output_shape(sa4, sb4, sig::ConvShape::Valid, out4, &is_empty).is_ok());
+        CHECK(is_empty);
     }
 }
 
