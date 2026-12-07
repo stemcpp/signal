@@ -1053,9 +1053,20 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
 [[nodiscard]] Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, MutArrayRef<c64> r_out,
                           MutArrayRef<f64> lags_out = {}, Allocator* alloc = nullptr);
 
+// Scaled and maxlag-bounded cross-correlation (`r_out.size() >= xcov_length(nx, ny, maxlag)`).
+[[nodiscard]] Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale,
+                          MutArrayRef<f64> r_out, MutArrayRef<f64> lags_out = {},
+                          Allocator* alloc = nullptr);
+[[nodiscard]] Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, i32 maxlag, XcorrScale scale,
+                          MutArrayRef<c64> r_out, MutArrayRef<f64> lags_out = {},
+                          Allocator* alloc = nullptr);
+
 // Cross-covariance (mean-removed cross-correlation; `c_out.size() >= xcov_length(nx, ny, maxlag)`).
 [[nodiscard]] Error xcov(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale,
                          MutArrayRef<f64> c_out, MutArrayRef<f64> lags_out = {},
+                         Allocator* alloc = nullptr);
+[[nodiscard]] Error xcov(ArrayRef<c64> x, ArrayRef<c64> y, i32 maxlag, XcorrScale scale,
+                         MutArrayRef<c64> c_out, MutArrayRef<f64> lags_out = {},
                          Allocator* alloc = nullptr);
 
 // 2-D cross-correlation (column-major `ra x ca` and `rb x cb` -> `(ra+rb-1) x (ca+cb-1)`).

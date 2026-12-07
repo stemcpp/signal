@@ -888,6 +888,42 @@ void test_conv_xcorr_transforms_multirate() {
     CHECK(sig::xcov(s1, s1, 3, sig::XcorrScale::Coeff, xc, xlags).is_ok());
     CHECK_NEAR(xc[3], 1.0, 1e-12);
 
+    // Scaled & maxlag-bounded xcorr (f64: None/Biased/Unbiased/Coeff + unequal + maxlag > N-1)
+    const f64 xr[3] = {1.0, 2.0, 3.0};
+    f64 xrb[5]{}, xrl[5]{};
+    CHECK(sig::xcorr(xr, xr, -1, sig::XcorrScale::Biased, xrb, xrl).is_ok());
+    CHECK_NEAR(xrb[2], 14.0 / 3.0, 1e-12);
+    CHECK_NEAR(xrl[0], -2.0, 1e-12);
+    CHECK_NEAR(xrl[4],  2.0, 1e-12);
+    f64 xru[3]{};
+    CHECK(sig::xcorr(xr, xr, 1, sig::XcorrScale::Unbiased, xru).is_ok());
+    CHECK_NEAR(xru[0], 8.0 / 2.0, 1e-12);
+    CHECK_NEAR(xru[1], 14.0 / 3.0, 1e-12);
+    CHECK_NEAR(xru[2], 8.0 / 2.0, 1e-12);
+    const f64 yr[2] = {4.0, 5.0};
+    f64 xrw[9]{}, xrwl[9]{};
+    CHECK(sig::xcorr(xr, yr, 4, sig::XcorrScale::None, xrw, xrwl).is_ok());
+    CHECK_NEAR(xrw[0], 0.0, 1e-12);
+    CHECK_NEAR(xrw[4], 14.0, 1e-12); // 1*4 + 2*5 + 3*0
+    CHECK_NEAR(xrw[8], 0.0, 1e-12);
+    CHECK_NEAR(xrwl[0], -4.0, 1e-12);
+
+    // Scaled & maxlag-bounded xcorr + xcov (c64)
+    {
+        const c64 cx[2] = {c64(1.0, 1.0), c64(2.0, -1.0)};
+        c64 cxr[5]{};
+        f64 cxl[5]{};
+        CHECK(sig::xcorr(cx, cx, 2, sig::XcorrScale::Coeff, cxr, cxl).is_ok());
+        CHECK_NEAR(cxr[2].real(), 1.0, 1e-12);
+        CHECK_NEAR(cxr[2].imag(), 0.0, 1e-12);
+        CHECK_NEAR(cxr[0].real(), 0.0, 1e-12);
+        CHECK_NEAR(cxl[0], -2.0, 1e-12);
+        c64 cxc[3]{};
+        CHECK(sig::xcov(cx, cx, 1, sig::XcorrScale::Coeff, cxc).is_ok());
+        CHECK_NEAR(cxc[1].real(), 1.0, 1e-12);
+        CHECK_NEAR(cxc[1].imag(), 0.0, 1e-12);
+    }
+
     f64 m2[9]{};
     const f64 m1[4] = {1.0, 2.0, 3.0, 4.0};
     CHECK(sig::xcorr2(MatRef<f64>(m1, 2, 2), MatRef<f64>(m1, 2, 2), MutMatRef<f64>(m2, 3, 3)).is_ok());

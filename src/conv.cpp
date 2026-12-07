@@ -392,12 +392,19 @@ Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, MutArrayRef<c64> r_out, MutArrayRe
     return Error::ok();
 }
 
-Error xcov(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale, MutArrayRef<f64> c_out,
-           MutArrayRef<f64> lags_out, Allocator* alloc) {
+namespace {
+
+[[nodiscard]] inline f64 sq_mag(f64 v) noexcept { return v * v; }
+[[nodiscard]] inline f64 sq_mag(c64 v) noexcept { return keel::norm(v); }
+
+template <typename T>
+[[nodiscard]] Error xcorr_scaled_impl(ArrayRef<T> x, ArrayRef<T> y, i32 maxlag, XcorrScale scale,
+                                      MutArrayRef<T> r_out, MutArrayRef<f64> lags_out,
+                                      Allocator* alloc) {
     const usize nx = x.size();
     const usize ny = y.size();
     const usize out_len = xcov_length(nx, ny, maxlag);
-    if (c_out.size() < out_len || (!lags_out.empty() && lags_out.size() < out_len)) {
+    if (r_out.size() < out_len || (!lags_out.empty() && lags_out.size() < out_len)) {
         return ErrorCode::InvalidArgument;
     }
     if (out_len == 0) {
@@ -405,44 +412,39 @@ Error xcov(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale, MutAr
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> xc(nx, 0.0, scratch.allocator());
-    Array<f64> yc(ny, 0.0, scratch.allocator());
-    if (nx > 0) {
-        f64 s = 0.0;
-        for (usize i = 0; i < nx; ++i) s += x[i];
-        const f64 m = s / as<f64>(nx);
-        for (usize i = 0; i < nx; ++i) xc[i] = x[i] - m;
-    }
-    if (ny > 0) {
-        f64 s = 0.0;
-        for (usize i = 0; i < ny; ++i) s += y[i];
-        const f64 m = s / as<f64>(ny);
-        for (usize i = 0; i < ny; ++i) yc[i] = y[i] - m;
-    }
-
     const usize n_max = keel::max(nx, ny);
     const usize nc = (n_max > 0) ? (2 * n_max - 1) : 0;
-    Array<f64> cfull(nc, 0.0, scratch.allocator());
-    Array<f64> lfull(nc, 0.0, scratch.allocator());
-    KEEL_TRY(
-        xcorr(xc.as_ref(), yc.as_ref(), cfull.as_mut_ref(), lfull.as_mut_ref(), scratch.allocator()));
+    Array<T> rfull(nc, T{}, scratch.allocator());
+    KEEL_TRY(xcorr(x, y, rfull.as_mut_ref(), {}, scratch.allocator()));
 
     if (scale == XcorrScale::Biased) {
         const f64 inv = (n_max > 0) ? (1.0 / as<f64>(n_max)) : 0.0;
-        for (usize i = 0; i < nc; ++i) cfull[i] *= inv;
-    } else if (scale == XcorrScale::Unbiased) {
         for (usize i = 0; i < nc; ++i) {
-            const f64 div = as<f64>(n_max) - keel::abs(lfull[i]);
-            cfull[i] = (div > 0.0) ? (cfull[i] / div) : 0.0;
+            rfull[i] *= inv;
+        }
+    } else if (scale == XcorrScale::Unbiased) {
+        const i64 full_lag = as<i64>(n_max) - 1;
+        for (usize i = 0; i < nc; ++i) {
+            const i64 lag = as<i64>(i) - full_lag;
+            const i64 abs_lag = (lag < 0) ? -lag : lag;
+            const f64 div = as<f64>(as<i64>(n_max) - abs_lag);
+            rfull[i] = (div > 0.0) ? (rfull[i] * (1.0 / div)) : T{};
         }
     } else if (scale == XcorrScale::Coeff) {
         f64 c0x = 0.0;
         f64 c0y = 0.0;
-        for (usize i = 0; i < nx; ++i) c0x += xc[i] * xc[i];
-        for (usize i = 0; i < ny; ++i) c0y += yc[i] * yc[i];
+        for (usize i = 0; i < nx; ++i) c0x += sq_mag(x[i]);
+        for (usize i = 0; i < ny; ++i) c0y += sq_mag(y[i]);
         const f64 denom = keel::sqrt(c0x * c0y);
         if (denom > 0.0) {
-            for (usize i = 0; i < nc; ++i) cfull[i] /= denom;
+            const f64 inv = 1.0 / denom;
+            for (usize i = 0; i < nc; ++i) {
+                rfull[i] *= inv;
+            }
+        } else {
+            for (usize i = 0; i < nc; ++i) {
+                rfull[i] = T{};
+            }
         }
     }
 
@@ -454,9 +456,64 @@ Error xcov(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale, MutAr
         if (!lags_out.empty()) {
             lags_out[dst] = as<f64>(m);
         }
-        c_out[dst] = (src >= 0 && as<usize>(src) < nc) ? cfull[as<usize>(src)] : 0.0;
+        r_out[dst] = (src >= 0 && as<usize>(src) < nc) ? rfull[as<usize>(src)] : T{};
     }
     return Error::ok();
+}
+
+template <typename T>
+[[nodiscard]] Error xcov_impl(ArrayRef<T> x, ArrayRef<T> y, i32 maxlag, XcorrScale scale,
+                              MutArrayRef<T> c_out, MutArrayRef<f64> lags_out,
+                              Allocator* alloc) {
+    const usize nx = x.size();
+    const usize ny = y.size();
+    const usize out_len = xcov_length(nx, ny, maxlag);
+    if (c_out.size() < out_len || (!lags_out.empty() && lags_out.size() < out_len)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (out_len == 0) {
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> xc(nx, T{}, scratch.allocator());
+    Array<T> yc(ny, T{}, scratch.allocator());
+    if (nx > 0) {
+        T s{};
+        for (usize i = 0; i < nx; ++i) s += x[i];
+        const T m = s / as<f64>(nx);
+        for (usize i = 0; i < nx; ++i) xc[i] = x[i] - m;
+    }
+    if (ny > 0) {
+        T s{};
+        for (usize i = 0; i < ny; ++i) s += y[i];
+        const T m = s / as<f64>(ny);
+        for (usize i = 0; i < ny; ++i) yc[i] = y[i] - m;
+    }
+    return xcorr_scaled_impl<T>(xc.as_ref(), yc.as_ref(), maxlag, scale, c_out, lags_out,
+                                scratch.allocator());
+}
+
+} // namespace
+
+Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale, MutArrayRef<f64> r_out,
+            MutArrayRef<f64> lags_out, Allocator* alloc) {
+    return xcorr_scaled_impl<f64>(x, y, maxlag, scale, r_out, lags_out, alloc);
+}
+
+Error xcorr(ArrayRef<c64> x, ArrayRef<c64> y, i32 maxlag, XcorrScale scale, MutArrayRef<c64> r_out,
+            MutArrayRef<f64> lags_out, Allocator* alloc) {
+    return xcorr_scaled_impl<c64>(x, y, maxlag, scale, r_out, lags_out, alloc);
+}
+
+Error xcov(ArrayRef<f64> x, ArrayRef<f64> y, i32 maxlag, XcorrScale scale, MutArrayRef<f64> c_out,
+           MutArrayRef<f64> lags_out, Allocator* alloc) {
+    return xcov_impl<f64>(x, y, maxlag, scale, c_out, lags_out, alloc);
+}
+
+Error xcov(ArrayRef<c64> x, ArrayRef<c64> y, i32 maxlag, XcorrScale scale, MutArrayRef<c64> c_out,
+           MutArrayRef<f64> lags_out, Allocator* alloc) {
+    return xcov_impl<c64>(x, y, maxlag, scale, c_out, lags_out, alloc);
 }
 
 Error xcorr2(MatRef<f64> a, MatRef<f64> b, MutMatRef<f64> out, Allocator* alloc) {
