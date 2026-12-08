@@ -531,4 +531,59 @@ extern template class SinCosOscillator<f64>;
 [[nodiscard]] Error waveshape_cubic(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error waveshape_cubic(ArrayRef<f32> x, MutArrayRef<f32> out) noexcept;
 
+// ============================================================================
+// Multi-Channel Stateful DSP System Object Kernels
+// ============================================================================
+
+struct IirFilterBank {
+    Array<Array<c64>> states;
+    bool is_complex = false;
+
+    IirFilterBank() noexcept = default;
+    explicit IirFilterBank(Allocator* alloc) noexcept : states(alloc) {}
+
+    void reset() noexcept;
+    [[nodiscard]] Error clone_into(IirFilterBank& dst, Allocator* alloc) const;
+    [[nodiscard]] Error step_real(ArrayRef<f64> num, ArrayRef<f64> den, MatRef<f64> x,
+                                  MutMatRef<f64> y, Allocator* alloc);
+    [[nodiscard]] Error step_complex(ArrayRef<f64> num, ArrayRef<f64> den, MatRef<c64> x,
+                                     MutMatRef<c64> y, Allocator* alloc);
+};
+
+struct FirInterpolatorBank {
+    i32 factor = 2;
+    Array<f64> num;
+    Array<Array<c64>> delay;
+    bool is_complex = false;
+
+    FirInterpolatorBank() noexcept = default;
+    explicit FirInterpolatorBank(Allocator* alloc) noexcept : num(alloc), delay(alloc) {}
+
+    void reset() noexcept;
+    void ensure_default_filter(Allocator* alloc);
+    [[nodiscard]] Error clone_into(FirInterpolatorBank& dst, Allocator* alloc) const;
+    [[nodiscard]] Error step_real(MatRef<f64> x, MutMatRef<f64> y, Allocator* alloc);
+    [[nodiscard]] Error step_complex(MatRef<c64> x, MutMatRef<c64> y, Allocator* alloc);
+};
+
+struct VarFracDelayBank {
+    i32 max_delay = 65536;
+    f64 init_cond = 0.0;
+    Array<Array<c64>> rings;
+    usize ring_cap = 0u;
+    usize head = 0u;
+    usize filled = 0u;
+    bool is_complex = false;
+
+    VarFracDelayBank() noexcept = default;
+    explicit VarFracDelayBank(Allocator* alloc) noexcept : rings(alloc) {}
+
+    void reset() noexcept;
+    [[nodiscard]] Error clone_into(VarFracDelayBank& dst, Allocator* alloc) const;
+    [[nodiscard]] Error step_real(MatRef<f64> x, ArrayRef<f64> delay, MutMatRef<f64> y,
+                                  Allocator* alloc);
+    [[nodiscard]] Error step_complex(MatRef<c64> x, ArrayRef<f64> delay, MutMatRef<c64> y,
+                                     Allocator* alloc);
+};
+
 } // namespace stem::signal

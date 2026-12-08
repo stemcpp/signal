@@ -170,6 +170,8 @@ set(STEM_SIGNAL_SOURCES
     src/waveforms.cpp
     src/pulse_roi.cpp
     src/streaming.cpp
+    src/signal_batch.cpp
+    src/dsp_objects.cpp
 )
 
 if(STEM_SIGNAL_WITH_HIGHWAY)

@@ -2961,6 +2961,150 @@ void test_phase2_streaming_dsp() {
     }
 }
 
+void test_stage4b_batch_and_dsp_objects() {
+    // convmtx & bitrevorder & downsample_cols & upsample_cols
+    {
+        const f64 h[2] = {1.0, 2.0};
+        f64 m[6]{};
+        CHECK(sig::convmtx(ArrayRef<f64>(h, 2), 2u, true, MutMatRef<f64>(MutArrayRef<f64>(m, 6), 3u, 2u)).is_ok());
+        CHECK_NEAR(m[0], 1.0, 1e-12);
+        CHECK_NEAR(m[1], 2.0, 1e-12);
+        CHECK_NEAR(m[4], 1.0, 1e-12);
+        CHECK_NEAR(m[5], 2.0, 1e-12);
+
+        const keel::u32 in_br[4] = {0u, 1u, 2u, 3u};
+        keel::u32 out_br[4]{};
+        CHECK(sig::bitrevorder_elems(ArrayRef<keel::u32>(in_br, 4), MutArrayRef<keel::u32>(out_br, 4)).is_ok());
+        CHECK(out_br[0] == 0u && out_br[1] == 2u && out_br[2] == 1u && out_br[3] == 3u);
+
+        const f64 mat_in[4] = {1.0, 2.0, 3.0, 4.0};
+        f64 down_out[2]{};
+        CHECK(sig::downsample_cols(MatRef<f64>(ArrayRef<f64>(mat_in, 4), 2u, 2u), 2u, 0u,
+                                   MutMatRef<f64>(MutArrayRef<f64>(down_out, 2), 1u, 2u)).is_ok());
+        CHECK_NEAR(down_out[0], 1.0, 1e-12);
+        CHECK_NEAR(down_out[1], 3.0, 1e-12);
+
+        f64 up_out[4]{};
+        CHECK(sig::upsample_cols(MatRef<f64>(ArrayRef<f64>(down_out, 2), 1u, 2u), 2u, 1u,
+                                 MutMatRef<f64>(MutArrayRef<f64>(up_out, 4), 2u, 2u)).is_ok());
+        CHECK_NEAR(up_out[0], 0.0, 1e-12);
+        CHECK_NEAR(up_out[1], 1.0, 1e-12);
+        CHECK_NEAR(up_out[2], 0.0, 1e-12);
+        CHECK_NEAR(up_out[3], 3.0, 1e-12);
+    }
+
+    // intfilt_band_spec, predicates, ctf2zp, quantizers, db, sig_utils, pulstran_eval
+    {
+        Array<f64> f2, m;
+        CHECK(sig::intfilt_band_spec(2u, 2u, 0.5, f2, m).is_ok());
+        CHECK(f2.size() == m.size() && f2.size() >= 4u);
+
+        const f64 b_lp[3] = {1.0, 2.0, 1.0};
+        const f64 a_one[1] = {1.0};
+        CHECK(sig::is_linphase_coeffs(b_lp));
+        auto stab = sig::is_stable_den(a_one);
+        CHECK(stab.is_ok() && *stab);
+
+        const f64 num[2] = {1.0, 1.0};
+        const f64 den[2] = {1.0, -0.5};
+        const f64 sv[2] = {2.0, 1.0};
+        auto ctf = sig::ctf2zp(MatRef<f64>(ArrayRef<f64>(num, 2), 1u, 2u),
+                               MatRef<f64>(ArrayRef<f64>(den, 2), 1u, 2u),
+                               ArrayRef<f64>(sv, 2));
+        CHECK(ctf.is_ok());
+        CHECK_NEAR(ctf->k, 2.0, 1e-12);
+
+        const f64 db_in[2] = {1.0, 10.0};
+        f64 db_out[2]{};
+        sig::mag2db(ArrayRef<f64>(db_in, 2), MutArrayRef<f64>(db_out, 2));
+        CHECK_NEAR(db_out[0], 0.0, 1e-12);
+        CHECK_NEAR(db_out[1], 20.0, 1e-12);
+
+        const f64 u[2] = {-1.0, 1.0};
+        f64 q_out[2]{}, d_out[2]{};
+        sig::uencode_quantize(ArrayRef<f64>(u, 2), 1.0, 3, false, MutArrayRef<f64>(q_out, 2));
+        CHECK_NEAR(q_out[0], 0.0, 1e-12);
+        CHECK_NEAR(q_out[1], 7.0, 1e-12);
+        sig::udecode_values(ArrayRef<f64>(q_out, 2), 3, 1.0, false, false, MutArrayRef<f64>(d_out, 2));
+        CHECK_NEAR(d_out[0], -1.0, 1e-12);
+
+        const f64 per[6] = {1.0, 2.0, 3.0, 1.0, 2.0, 3.0};
+        CHECK(sig::seqperiod(ArrayRef<f64>(per, 6), 1e-9) == 3u);
+
+        f64 zcr_r = 0.0, zcr_c = 0.0;
+        const f64 zc[4] = {-1.0, 1.0, -1.0, 1.0};
+        sig::zerocrossrate(ArrayRef<f64>(zc, 4), 0.0, &zcr_r, &zcr_c);
+        CHECK_NEAR(zcr_c, 3.5, 1e-12);
+
+        const f64 t[4] = {0.0, 1.0, 2.0, 3.0};
+        const f64 d[2] = {0.0, 1.0};
+        f64 ps_out[4]{};
+        auto pulse_cb = [](ArrayRef<f64> sh, MutArrayRef<f64> out, void*) -> Error {
+            for (usize i = 0u; i < sh.size(); ++i) {
+                out[i] = sh[i] >= 0.0 ? 1.0 : 0.0;
+            }
+            return Error::ok();
+        };
+        CHECK(sig::pulstran_eval(ArrayRef<f64>(t, 4), ArrayRef<f64>(d, 2), pulse_cb, nullptr,
+                                 MutArrayRef<f64>(ps_out, 4)).is_ok());
+        CHECK_NEAR(ps_out[0], 1.0, 1e-12);
+        CHECK_NEAR(ps_out[1], 2.0, 1e-12);
+    }
+
+    // IirFilterBank, FirInterpolatorBank, VarFracDelayBank
+    {
+        sig::IirFilterBank iir;
+        const f64 num[2] = {0.5, 0.5};
+        const f64 den[1] = {1.0};
+        const f64 xin[4] = {1.0, 2.0, 3.0, 4.0};
+        f64 yout[4]{};
+        CHECK(iir.step_real(ArrayRef<f64>(num, 2), ArrayRef<f64>(den, 1),
+                            MatRef<f64>(ArrayRef<f64>(xin, 4), 2u, 2u),
+                            MutMatRef<f64>(MutArrayRef<f64>(yout, 4), 2u, 2u), nullptr).is_ok());
+        CHECK_NEAR(yout[0], 0.5, 1e-12);
+        CHECK_NEAR(yout[1], 1.5, 1e-12);
+
+        sig::FirInterpolatorBank interp;
+        interp.factor = 2;
+        f64 iout[4]{};
+        CHECK(interp.step_real(MatRef<f64>(ArrayRef<f64>(xin, 2), 2u, 1u),
+                               MutMatRef<f64>(MutArrayRef<f64>(iout, 4), 4u, 1u), nullptr).is_ok());
+
+        sig::VarFracDelayBank vfd;
+        const f64 d_arr[1] = {1.0};
+        f64 vout[2]{};
+        CHECK(vfd.step_real(MatRef<f64>(ArrayRef<f64>(xin, 2), 2u, 1u), ArrayRef<f64>(d_arr, 1),
+                            MutMatRef<f64>(MutArrayRef<f64>(vout, 2), 2u, 1u), nullptr).is_ok());
+        CHECK_NEAR(vout[0], 0.0, 1e-12);
+        CHECK_NEAR(vout[1], 1.0, 1e-12);
+    }
+
+    // grpdelay_fvec, filternorm_eval, freqs_auto_grid, tsa_pulse_times, bitrev_indices_1based
+    {
+        const f64 b[3] = {1.0, 1.0, 1.0};
+        const f64 a[1] = {1.0};
+        const f64 fv[2] = {0.0, 1.0};
+        f64 gd[2]{};
+        CHECK(sig::grpdelay_fvec(ArrayRef<f64>(b, 3), ArrayRef<f64>(a, 1), ArrayRef<f64>(fv, 2), 0.0,
+                                 MutArrayRef<f64>(gd, 2)).is_ok());
+        CHECK_NEAR(gd[0], 1.0, 1e-12);
+
+        const c64 hfz[4] = {{1.0, 0.0}, {1.0, 0.0}, {1.0, 0.0}, {1.0, 0.0}};
+        auto fn2 = sig::filternorm_eval(ArrayRef<c64>(hfz, 4), 2.0);
+        CHECK(fn2.is_ok() && keel::abs(*fn2 - 1.0) < 1e-12);
+
+        const f64 fb[1] = {1.0};
+        const f64 fa[2] = {1.0, 100.0};
+        auto fg = sig::freqs_auto_grid(ArrayRef<f64>(fb, 1), ArrayRef<f64>(fa, 2), 200);
+        CHECK(fg.is_ok() && fg->size() == 200u);
+
+        f64 idx4[4]{};
+        CHECK(sig::bitrev_indices_1based(MutArrayRef<f64>(idx4, 4)).is_ok());
+        CHECK_NEAR(idx4[1], 3.0, 1e-12);
+        CHECK_NEAR(idx4[2], 2.0, 1e-12);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2987,6 +3131,7 @@ int main() {
     test_phase1_rbj_biquad_eq();
     test_phase1_f32_c32_overloads();
     test_phase2_streaming_dsp();
+    test_stage4b_batch_and_dsp_objects();
 
     if (g_failures == 0) {
         keel::println("ALL stem::signal TESTS PASSED");

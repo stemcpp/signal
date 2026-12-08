@@ -1564,6 +1564,189 @@ struct BufferFramesResult {
                                                        bool force_complete_only,
                                                        Allocator* alloc = nullptr);
 
+// ── Stage 4B Batch & Utility Kernels ────────────────────────────────────────
+
+[[nodiscard]] Error convmtx(ArrayRef<u8> h, usize n, bool h_is_col, MutMatRef<u8> out) noexcept;
+[[nodiscard]] Error convmtx(ArrayRef<keel::u16> h, usize n, bool h_is_col, MutMatRef<keel::u16> out) noexcept;
+[[nodiscard]] Error convmtx(ArrayRef<u32> h, usize n, bool h_is_col, MutMatRef<u32> out) noexcept;
+[[nodiscard]] Error convmtx(ArrayRef<f64> h, usize n, bool h_is_col, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error convmtx(ArrayRef<c64> h, usize n, bool h_is_col, MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error convmtx(ArrayRef<i64> h, usize n, bool h_is_col, MutMatRef<i64> out) noexcept;
+[[nodiscard]] Error convmtx(ArrayRef<u64> h, usize n, bool h_is_col, MutMatRef<u64> out) noexcept;
+
+[[nodiscard]] Error bitrevorder_elems(ArrayRef<u8> in, MutArrayRef<u8> out) noexcept;
+[[nodiscard]] Error bitrevorder_elems(ArrayRef<keel::u16> in, MutArrayRef<keel::u16> out) noexcept;
+[[nodiscard]] Error bitrevorder_elems(ArrayRef<u32> in, MutArrayRef<u32> out) noexcept;
+[[nodiscard]] Error bitrevorder_elems(ArrayRef<u64> in, MutArrayRef<u64> out) noexcept;
+[[nodiscard]] Error bitrevorder_elems(ArrayRef<c64> in, MutArrayRef<c64> out) noexcept;
+
+[[nodiscard]] Error downsample_cols(MatRef<u8> x, usize n, usize phase, MutMatRef<u8> out) noexcept;
+[[nodiscard]] Error downsample_cols(MatRef<keel::u16> x, usize n, usize phase, MutMatRef<keel::u16> out) noexcept;
+[[nodiscard]] Error downsample_cols(MatRef<u32> x, usize n, usize phase, MutMatRef<u32> out) noexcept;
+[[nodiscard]] Error downsample_cols(MatRef<f64> x, usize n, usize phase, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error downsample_cols(MatRef<c64> x, usize n, usize phase, MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error downsample_cols(MatRef<i64> x, usize n, usize phase, MutMatRef<i64> out) noexcept;
+[[nodiscard]] Error downsample_cols(MatRef<u64> x, usize n, usize phase, MutMatRef<u64> out) noexcept;
+
+[[nodiscard]] Error upsample_cols(MatRef<u8> x, usize n, usize phase, MutMatRef<u8> out) noexcept;
+[[nodiscard]] Error upsample_cols(MatRef<keel::u16> x, usize n, usize phase, MutMatRef<keel::u16> out) noexcept;
+[[nodiscard]] Error upsample_cols(MatRef<u32> x, usize n, usize phase, MutMatRef<u32> out) noexcept;
+[[nodiscard]] Error upsample_cols(MatRef<f64> x, usize n, usize phase, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error upsample_cols(MatRef<c64> x, usize n, usize phase, MutMatRef<c64> out) noexcept;
+[[nodiscard]] Error upsample_cols(MatRef<i64> x, usize n, usize phase, MutMatRef<i64> out) noexcept;
+[[nodiscard]] Error upsample_cols(MatRef<u64> x, usize n, usize phase, MutMatRef<u64> out) noexcept;
+
+void interleave_complex(ArrayRef<f64> re, ArrayRef<f64> im, MutArrayRef<c64> out) noexcept;
+void deinterleave_complex(ArrayRef<c64> z, MutArrayRef<f64> re, MutArrayRef<f64> im) noexcept;
+
+[[nodiscard]] Error intfilt_band_spec(usize r, usize n, f64 alpha, Array<f64>& out_f2,
+                                      Array<f64>& out_m, Allocator* alloc = nullptr);
+
+[[nodiscard]] bool sos_has_zero_a0(MatRef<f64> sos) noexcept;
+[[nodiscard]] Error sosfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfiltfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y,
+                                     Allocator* alloc = nullptr);
+
+[[nodiscard]] Error shiftdata_perm(usize dim, usize ndims, Array<i32>& out_perm,
+                                   Allocator* alloc = nullptr);
+[[nodiscard]] Error validate_perm_vector(ArrayRef<f64> perm, Array<i32>& out_perm,
+                                         Allocator* alloc = nullptr);
+
+void uencode_quantize(ArrayRef<f64> u, f64 v, i32 n_bits, bool signed_out,
+                      MutArrayRef<f64> out) noexcept;
+void udecode_values(ArrayRef<f64> u, i32 n_bits, f64 v, bool is_signed, bool wrap,
+                    MutArrayRef<f64> out) noexcept;
+
+[[nodiscard]] Error validate_fir_bands(ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w,
+                                       bool check_total_width = false) noexcept;
+[[nodiscard]] bool check_freq_edges_nyquist(ArrayRef<f64> f, f64 fs, bool strict_lt) noexcept;
+[[nodiscard]] Error check_wn_strict_increasing(ArrayRef<f64> wn) noexcept;
+[[nodiscard]] bool is_nondecreasing(ArrayRef<f64> f) noexcept;
+[[nodiscard]] bool is_strictly_increasing_finite(ArrayRef<f64> x) noexcept;
+[[nodiscard]] bool all_positive_finite(ArrayRef<f64> x) noexcept;
+[[nodiscard]] bool all_in_closed_range(ArrayRef<f64> x, f64 lo, f64 hi) noexcept;
+
+[[nodiscard]] Error polystab_trim(ArrayRef<f64> a, Array<f64>& out, Allocator* alloc = nullptr);
+[[nodiscard]] Error polystab_trim(ArrayRef<c64> a, Array<c64>& out, Allocator* alloc = nullptr);
+
+[[nodiscard]] bool is_trivial_den(ArrayRef<f64> a, f64 tol = 1e-12) noexcept;
+[[nodiscard]] f64 max_abs_f64(ArrayRef<f64> x) noexcept;
+[[nodiscard]] f64 max_abs_c64(ArrayRef<c64> x) noexcept;
+[[nodiscard]] Result<bool> is_stable_den(ArrayRef<f64> a, Allocator* alloc = nullptr);
+[[nodiscard]] Result<bool> is_minphase_tf(ArrayRef<f64> b, ArrayRef<f64> a,
+                                          Allocator* alloc = nullptr);
+[[nodiscard]] Result<bool> is_maxphase_tf(ArrayRef<f64> b, ArrayRef<f64> a,
+                                          Allocator* alloc = nullptr);
+[[nodiscard]] bool is_linphase_coeffs(ArrayRef<f64> b, f64 tol = 1e-12) noexcept;
+[[nodiscard]] bool is_allpass_coeffs(ArrayRef<f64> b, ArrayRef<f64> a, f64 tol = 1e-9) noexcept;
+
+[[nodiscard]] Result<ZpkResult> ctf2zp(MatRef<f64> num, MatRef<f64> den, ArrayRef<f64> sv,
+                                       Allocator* alloc = nullptr);
+[[nodiscard]] f64 product_f64(ArrayRef<f64> x) noexcept;
+void pack_sos_row(ArrayRef<f64> b, ArrayRef<f64> a, usize row_idx, MutMatRef<f64> sos) noexcept;
+
+[[nodiscard]] Error medfilt1_cols(MatRef<f64> x, usize k, bool zeropad, MutMatRef<f64> out,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error fillgaps_cols(MatRef<f64> x, usize maxlen, usize order, MutMatRef<f64> out,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error fillgaps_cols(MatRef<c64> x, usize maxlen, usize order, MutMatRef<c64> out,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error sgolayfilt_batch(MatRef<f64> x, i32 order, i32 framelen, ArrayRef<f64> weights,
+                                     i32 dim, MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error dct_batch(MatRef<f64> x, usize n_out, i32 dim, DctType type, bool inverse,
+                              MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error goertzel(ArrayRef<f64> x, ArrayRef<f64> ind_1based, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error goertzel(ArrayRef<c64> x, ArrayRef<f64> ind_1based, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error hilbert_slices(ArrayRef<f64> real_all, usize slice_len, usize fft_len,
+                                   usize n_slices, MutArrayRef<c64> out, Allocator* alloc = nullptr);
+
+void db_voltage(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+void db_voltage(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+void db_power(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+void db_power(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+void db2mag(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+void db2mag(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+void mag2db(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+void mag2db(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+void db2pow(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+void db2pow(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+void pow2db(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+void pow2db(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+
+[[nodiscard]] f64 slice_rms(ArrayRef<f64> x) noexcept;
+[[nodiscard]] f64 slice_rssq(ArrayRef<f64> x) noexcept;
+[[nodiscard]] f64 slice_peak2peak(ArrayRef<f64> x) noexcept;
+[[nodiscard]] f64 slice_peak2rms(ArrayRef<f64> x) noexcept;
+
+[[nodiscard]] usize seqperiod(ArrayRef<f64> x, f64 tol) noexcept;
+void zerocrossrate(ArrayRef<f64> x, f64 level, f64* rate_out, f64* count_out) noexcept;
+void cusum(ArrayRef<f64> x, f64 climit, f64 mshift, Optional<f64> tmean, Optional<f64> tdev,
+           MutArrayRef<f64> uppersum, MutArrayRef<f64> lowersum,
+           i64* iupper_first, i64* ilower_first) noexcept;
+
+void sigroi_to_col_pairs(ArrayRef<SigRoi> rois, MutMatRef<f64> out) noexcept;
+void col_pairs_to_sigroi(MatRef<f64> mat, MutArrayRef<SigRoi> out) noexcept;
+void rainflow_to_matrix(ArrayRef<RainflowCycle> cycles, MutMatRef<f64> out) noexcept;
+void add_scalar(ArrayRef<f64> in, f64 offset, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] f64 sum_squares(ArrayRef<f64> x) noexcept;
+[[nodiscard]] f64 sum_norm_squares(ArrayRef<c64> x) noexcept;
+
+void psd_conf_interval_scale(ArrayRef<f64> pxx, f64 r1_lo, f64 r1_hi, f64 r2_lo, f64 r2_hi,
+                             bool real_input, bool nfft_even, MutMatRef<f64> out) noexcept;
+void hann_periodic(MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error stft_batch(MatRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
+                               StftRange range, MutArrayRef<c64> out_3d,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error stft_batch(MatRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
+                               StftRange range, MutArrayRef<c64> out_3d,
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error instfreq_batch(MatRef<f64> x, const PspectrumOptions& opts,
+                                   Array<f64>& out_flat, Array<f64>& t_out, usize* n_t_out,
+                                   Allocator* alloc = nullptr);
+[[nodiscard]] Error instfreq_batch(MatRef<c64> x, const PspectrumOptions& opts,
+                                   Array<f64>& out_flat, Array<f64>& t_out, usize* n_t_out,
+                                   Allocator* alloc = nullptr);
+[[nodiscard]] Error instbw_batch(MatRef<f64> x, const PspectrumOptions& opts,
+                                 Array<f64>& out_flat, Array<f64>& t_out, usize* n_t_out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error instbw_batch(MatRef<c64> x, const PspectrumOptions& opts,
+                                 Array<f64>& out_flat, Array<f64>& t_out, usize* n_t_out,
+                                 Allocator* alloc = nullptr);
+
+[[nodiscard]] Error pulstran_eval(ArrayRef<f64> t, ArrayRef<f64> d,
+                                  Error (*cb)(ArrayRef<f64> shifted, MutArrayRef<f64> pulse, void* ctx),
+                                  void* ctx, MutArrayRef<f64> out, Allocator* alloc = nullptr);
+
+[[nodiscard]] Error grpdelay_fvec(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> fvec, f64 fs,
+                                  MutArrayRef<f64> gd_out, Allocator* alloc = nullptr);
+[[nodiscard]] Result<f64> filternorm_eval(ArrayRef<c64> h_freqz, f64 pnorm) noexcept;
+[[nodiscard]] Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts,
+                                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error tsa_pulse_times(ArrayRef<f64> x, f64 fs, ArrayRef<f64> t_pulse,
+                                    Array<f64>& avg_out, Array<f64>& time_out,
+                                    Allocator* alloc = nullptr);
+void psd_onesided_to_twosided(ArrayRef<f64> p_one, f64 fs, usize full_n,
+                              MutArrayRef<f64> p_two, MutArrayRef<f64> f_two) noexcept;
+void hamming_sym(MutArrayRef<f64> out) noexcept;
+void scale_freq_time_axes(MutArrayRef<f64> f, MutArrayRef<f64> t, f64 fs) noexcept;
+void spectrogram_psd(MatRef<c64> s, ArrayRef<f64> win, f64 fs, MutMatRef<f64> ps_out) noexcept;
+void spectrogram_psd_db(MatRef<f64> ps, MutMatRef<f64> pdb_out) noexcept;
+[[nodiscard]] Error spectrogram_reassigned(ArrayRef<f64> x, ArrayRef<f64> win, usize noverlap,
+                                           usize nfft_eff, f64 fs, MatRef<c64> s,
+                                           ArrayRef<f64> f, ArrayRef<f64> t,
+                                           MutMatRef<f64> fc_out, MutMatRef<f64> tc_out,
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Error bitrev_indices_1based(MutArrayRef<f64> out) noexcept;
+void iota_1based(MutArrayRef<f64> out) noexcept;
+void lin_grid(f64 start, f64 step, MutArrayRef<f64> out) noexcept;
+void for_each_roi_slice(ArrayRef<SigRoi> rois, i64 sig_len,
+                        void (*cb)(usize idx, usize start, usize len, void* ctx),
+                        void* ctx) noexcept;
+[[nodiscard]] Error trim_trailing_zeros(ArrayRef<f64> x, f64 tol, Array<f64>& out,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<i32> firtype(ArrayRef<f64> b, f64 tol = 1e-10) noexcept;
+
 } // namespace stem::signal
 
 #include "stem/signal_stream.h"
