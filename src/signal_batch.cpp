@@ -1812,4 +1812,355 @@ Result<i32> firtype(ArrayRef<f64> b, f64 tol) noexcept {
     return ErrorCode::InvalidArgument;
 }
 
+namespace {
+
+[[nodiscard]] bool all_finite_c64(ArrayRef<c64> v) noexcept {
+    for (usize i = 0u; i < v.size(); ++i) {
+        if (!keel::is_finite(v[i].real()) || !keel::is_finite(v[i].imag())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Array<c64> strip_leading_zero_c64(ArrayRef<c64> v, Allocator* alloc) {
+    usize start = 0u;
+    while (start < v.size() && v[start].real() == 0.0 && v[start].imag() == 0.0) {
+        ++start;
+    }
+    Array<c64> out(alloc);
+    if (start < v.size()) {
+        out.resize(v.size() - start);
+        for (usize i = start; i < v.size(); ++i) {
+            out[i - start] = v[i];
+        }
+    }
+    return out;
+}
+
+Array<c64> synthetic_divide_c64(ArrayRef<c64> poly, c64 p, Allocator* alloc) {
+    if (poly.size() <= 1u) {
+        return Array<c64>(alloc);
+    }
+    Array<c64> q(poly.size() - 1u, c64(0.0, 0.0), alloc);
+    q[0] = poly[0];
+    for (usize i = 1u; i + 1u < poly.size(); ++i) {
+        q[i] = poly[i] + p * q[i - 1u];
+    }
+    return q;
+}
+
+Array<c64> taylor_coeffs_c64(ArrayRef<c64> poly, c64 p, usize max_terms, Allocator* alloc) {
+    Array<c64> cur(poly.size(), c64(0.0, 0.0), alloc);
+    for (usize i = 0u; i < poly.size(); ++i) {
+        cur[i] = poly[i];
+    }
+    Array<c64> out(alloc);
+    const usize limit = (max_terms > 0u) ? keel::min(max_terms, poly.size()) : poly.size();
+    out.reserve(limit);
+    while (!cur.empty() && out.size() < limit) {
+        if (cur.size() == 1u) {
+            out.push_back(cur[0]);
+            break;
+        }
+        Array<c64> q = synthetic_divide_c64(cur.as_ref(), p, alloc);
+        out.push_back(cur[cur.size() - 1u] + p * q[q.size() - 1u]);
+        cur = keel::move(q);
+    }
+    return out;
+}
+
+Error residue_complex_strictly_proper(ArrayRef<c64> b_in, ArrayRef<c64> a_in,
+                                      Array<c64>& r_out, Array<c64>& p_out,
+                                      Allocator* alloc) {
+    if (!all_finite_c64(b_in) || !all_finite_c64(a_in)) {
+        return ErrorCode::InvalidArgument;
+    }
+    Array<c64> a_poly = strip_leading_zero_c64(a_in, alloc);
+    Array<c64> b_poly = strip_leading_zero_c64(b_in, alloc);
+    if (a_poly.empty() || (a_poly[0].real() == 0.0 && a_poly[0].imag() == 0.0)) {
+        return ErrorCode::Singular;
+    }
+
+    Array<c64> r_poly(alloc);
+    if (b_poly.size() >= a_poly.size()) {
+        const usize q_len = b_poly.size() - a_poly.size() + 1u;
+        Array<c64> bb(b_poly.size(), c64(0.0, 0.0), alloc);
+        for (usize i = 0u; i < b_poly.size(); ++i) {
+            bb[i] = b_poly[i];
+        }
+        const c64 a_lead = a_poly[0];
+        for (usize i = 0u; i < q_len; ++i) {
+            const c64 coef = bb[i] / a_lead;
+            for (usize j = 0u; j < a_poly.size(); ++j) {
+                bb[i + j] -= coef * a_poly[j];
+            }
+        }
+        usize r_off = q_len;
+        while (r_off < bb.size() && bb[r_off].real() == 0.0 && bb[r_off].imag() == 0.0) {
+            ++r_off;
+        }
+        if (r_off < bb.size()) {
+            const usize r_len = bb.size() - r_off;
+            r_poly.resize(r_len);
+            for (usize i = 0u; i < r_len; ++i) {
+                r_poly[i] = bb[r_off + i];
+            }
+        }
+    } else {
+        r_poly = keel::move(b_poly);
+    }
+
+    KEEL_TRY_ASSIGN(Array<c64> poles, stem::poly::roots(a_poly.as_ref(), alloc));
+    struct PoleGroup {
+        c64 p;
+        usize m;
+    };
+    Array<PoleGroup> groups(alloc);
+    Array<u8> grouped(poles.size(), u8{0}, alloc);
+    for (usize i = 0u; i < poles.size(); ++i) {
+        if (grouped[i] != 0u) continue;
+        grouped[i] = 1u;
+        PoleGroup g{poles[i], 1u};
+        for (usize j = i + 1u; j < poles.size(); ++j) {
+            if (grouped[j] != 0u) continue;
+            const f64 scale = keel::max(1.0, keel::max(keel::abs(poles[i]), keel::abs(poles[j])));
+            if (keel::abs(poles[j] - poles[i]) < 5e-4 * scale) {
+                grouped[j] = 1u;
+                ++g.m;
+                g.p += poles[j];
+            }
+        }
+        if (g.m > 1u) {
+            g.p /= as<f64>(g.m);
+            for (i32 it = 0; it < 16; ++it) {
+                const Array<c64> tv = taylor_coeffs_c64(a_poly.as_ref(), g.p, g.m + 1u, alloc);
+                if (g.m >= tv.size()) break;
+                const c64 den = as<f64>(g.m) * tv[g.m];
+                if (keel::abs(den) < 1e-300) break;
+                const c64 step = tv[g.m - 1u] / den;
+                g.p -= step;
+                if (keel::abs(step) <= 1e-15 * keel::max(1.0, keel::abs(g.p))) break;
+            }
+        }
+        groups.push_back(g);
+    }
+
+    Array<c64> a_prime(alloc);
+    if (a_poly.size() > 1u) {
+        const usize n = a_poly.size() - 1u;
+        a_prime.resize(n);
+        for (usize i = 0u; i < n; ++i) {
+            a_prime[i] = a_poly[i] * as<f64>(n - i);
+        }
+    }
+
+    r_out.clear();
+    p_out.clear();
+    r_out.reserve(poles.size());
+    p_out.reserve(poles.size());
+
+    for (usize gi = 0u; gi < groups.size(); ++gi) {
+        const PoleGroup& g = groups[gi];
+        if (g.m == 1u) {
+            const c64 num = r_poly.empty() ? c64(0.0, 0.0)
+                                           : stem::poly::polyval(r_poly.as_ref(), g.p);
+            const c64 den = stem::poly::polyval(a_prime.as_ref(), g.p);
+            if (keel::abs(den) < 1e-300) {
+                return ErrorCode::Singular;
+            }
+            r_out.push_back(num / den);
+            p_out.push_back(g.p);
+            continue;
+        }
+
+        Array<c64> dk(a_poly.size(), c64(0.0, 0.0), alloc);
+        for (usize i = 0u; i < a_poly.size(); ++i) {
+            dk[i] = a_poly[i];
+        }
+        for (usize d = 0u; d < g.m && dk.size() > 1u; ++d) {
+            dk = synthetic_divide_c64(dk.as_ref(), g.p, alloc);
+        }
+        const Array<c64> dser = taylor_coeffs_c64(dk.as_ref(), g.p, g.m, alloc);
+        if (dser.empty() || keel::abs(dser[0]) < 1e-300) {
+            return ErrorCode::Singular;
+        }
+
+        Array<c64> recip(g.m, c64(0.0, 0.0), alloc);
+        recip[0] = c64(1.0, 0.0) / dser[0];
+        for (usize j = 1u; j < g.m; ++j) {
+            c64 s(0.0, 0.0);
+            for (usize i = 1u; i <= j; ++i) {
+                const c64 di = (i < dser.size()) ? dser[i] : c64(0.0, 0.0);
+                s += di * recip[j - i];
+            }
+            recip[j] = -s / dser[0];
+        }
+
+        Array<c64> rser(g.m, c64(0.0, 0.0), alloc);
+        if (!r_poly.empty()) {
+            const Array<c64> rt = taylor_coeffs_c64(r_poly.as_ref(), g.p, g.m, alloc);
+            for (usize j = 0u; j < g.m && j < rt.size(); ++j) {
+                rser[j] = rt[j];
+            }
+        }
+
+        Array<c64> h_coeffs(g.m, c64(0.0, 0.0), alloc);
+        for (usize j = 0u; j < g.m; ++j) {
+            c64 acc(0.0, 0.0);
+            for (usize i = 0u; i <= j; ++i) {
+                acc += rser[i] * recip[j - i];
+            }
+            h_coeffs[j] = acc;
+        }
+        for (usize i = 0u; i < g.m; ++i) {
+            r_out.push_back(h_coeffs[g.m - 1u - i]);
+            p_out.push_back(g.p);
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error analog_impulse_from_poles(ArrayRef<c64> residues, ArrayRef<c64> poles, ArrayRef<f64> t,
+                                bool real_outputs, MutArrayRef<c64> h_out,
+                                MutArrayRef<f64> h_real_out,
+                                Allocator* scratch_alloc) noexcept {
+    (void)scratch_alloc;
+    if (residues.size() != poles.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize nt = t.size();
+    if (real_outputs) {
+        if (h_real_out.size() < nt) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (!h_out.empty() && h_out.size() < nt) {
+            return ErrorCode::InvalidArgument;
+        }
+    } else {
+        if (h_out.size() < nt) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (!h_real_out.empty() && h_real_out.size() < nt) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    if (nt == 0u) {
+        return Error::ok();
+    }
+
+    if (real_outputs) {
+        keel::zero_n(h_real_out.data(), nt);
+        if (!h_out.empty()) {
+            keel::zero_n(h_out.data(), nt);
+        }
+    } else {
+        keel::zero_n(h_out.data(), nt);
+        if (!h_real_out.empty()) {
+            keel::zero_n(h_real_out.data(), nt);
+        }
+    }
+
+    constexpr f64 kTol = 1e-8;
+    const usize n = poles.size();
+    for (usize k = 0u; k < n; ++k) {
+        usize m = 1u;
+        const f64 pk_abs = keel::abs(poles[k]);
+        const f64 thresh = kTol * (1.0 + pk_abs);
+        for (usize j = k + 1u; j-- > 0u;) {
+            if (keel::abs(poles[j] - poles[k]) <= thresh) {
+                m = k - j + 1u;
+            }
+        }
+        const usize p = m - 1u;
+        const c64 rk = residues[k];
+        const c64 pk = poles[k];
+        for (usize i = 0u; i < nt; ++i) {
+            const f64 ti = t[i];
+            f64 t_pow_over_fact = 1.0;
+            for (usize r = 1u; r <= p; ++r) {
+                t_pow_over_fact *= ti / as<f64>(r);
+            }
+            const c64 term = rk * t_pow_over_fact * keel::exp(pk * ti);
+            if (real_outputs) {
+                h_real_out[i] += term.real();
+            } else {
+                h_out[i] += term;
+            }
+        }
+    }
+
+    if (real_outputs && !h_out.empty()) {
+        for (usize i = 0u; i < nt; ++i) {
+            h_out[i] = c64(h_real_out[i], 0.0);
+        }
+    } else if (!real_outputs && !h_real_out.empty()) {
+        for (usize i = 0u; i < nt; ++i) {
+            h_real_out[i] = h_out[i].real();
+        }
+    }
+    return Error::ok();
+}
+
+Error analog_impulse_response(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<f64> t,
+                              bool real_inputs, MutArrayRef<c64> h_out, Allocator* alloc) {
+    const usize nt = t.size();
+    if (h_out.size() < nt) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    bool zero_imag = true;
+    for (usize i = 0u; i < b.size(); ++i) {
+        if (b[i].imag() != 0.0) {
+            zero_imag = false;
+            break;
+        }
+    }
+    if (zero_imag) {
+        for (usize i = 0u; i < a.size(); ++i) {
+            if (a[i].imag() != 0.0) {
+                zero_imag = false;
+                break;
+            }
+        }
+    }
+
+    if (real_inputs || zero_imag) {
+        Array<f64> br(b.size(), 0.0, salloc);
+        Array<f64> ar(a.size(), 0.0, salloc);
+        for (usize i = 0u; i < b.size(); ++i) br[i] = b[i].real();
+        for (usize i = 0u; i < a.size(); ++i) ar[i] = a[i].real();
+        KEEL_TRY_ASSIGN(const stem::poly::ResidueResult res,
+                        stem::poly::residue(br.as_ref(), ar.as_ref(), salloc));
+        if (real_inputs) {
+            Array<f64> h_re(nt, 0.0, salloc);
+            return analog_impulse_from_poles(res.r.as_ref(), res.p.as_ref(), t, true, h_out,
+                                             h_re.as_mut_ref(), salloc);
+        }
+        return analog_impulse_from_poles(res.r.as_ref(), res.p.as_ref(), t, false, h_out, {},
+                                         salloc);
+    }
+
+    Array<c64> r_out(salloc);
+    Array<c64> p_out(salloc);
+    KEEL_TRY(residue_complex_strictly_proper(b, a, r_out, p_out, salloc));
+    return analog_impulse_from_poles(r_out.as_ref(), p_out.as_ref(), t, false, h_out, {}, salloc);
+}
+
+Error analog_impulse_response(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> t,
+                              MutArrayRef<f64> h_out, Allocator* alloc) {
+    if (h_out.size() < t.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    KEEL_TRY_ASSIGN(const stem::poly::ResidueResult res, stem::poly::residue(b, a, salloc));
+    return analog_impulse_from_poles(res.r.as_ref(), res.p.as_ref(), t, true, {}, h_out, salloc);
+}
+
 } // namespace stem::signal

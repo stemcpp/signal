@@ -3103,6 +3103,61 @@ void test_stage4b_batch_and_dsp_objects() {
         CHECK_NEAR(idx4[1], 3.0, 1e-12);
         CHECK_NEAR(idx4[2], 2.0, 1e-12);
     }
+
+    // analog_impulse_from_poles & analog_impulse_response (simple, repeated, complex poles)
+    {
+        // Simple real pole: 1 / (s + 2) -> h(t) = exp(-2t)
+        const f64 b1[1] = {1.0};
+        const f64 a1[2] = {1.0, 2.0};
+        const f64 t[4] = {0.0, 0.5, 1.0, 2.0};
+        f64 h1[4]{};
+        CHECK(sig::analog_impulse_response(ArrayRef<f64>(b1, 1), ArrayRef<f64>(a1, 2),
+                                           ArrayRef<f64>(t, 4), MutArrayRef<f64>(h1, 4)).is_ok());
+        for (usize i = 0u; i < 4u; ++i) {
+            CHECK_NEAR(h1[i], keel::exp(-2.0 * t[i]), 1e-12);
+        }
+
+        // Repeated pole: 1 / (s + 2)^3 -> h(t) = 0.5 * t^2 * exp(-2t)
+        const c64 rk_rep[3] = {c64(0.0, 0.0), c64(0.0, 0.0), c64(1.0, 0.0)};
+        const c64 pk_rep[3] = {c64(-2.0, 0.0), c64(-2.0, 0.0), c64(-2.0, 0.0)};
+        f64 h_rep[4]{};
+        CHECK(sig::analog_impulse_from_poles(ArrayRef<c64>(rk_rep, 3), ArrayRef<c64>(pk_rep, 3),
+                                             ArrayRef<f64>(t, 4), true, {},
+                                             MutArrayRef<f64>(h_rep, 4)).is_ok());
+        for (usize i = 0u; i < 4u; ++i) {
+            CHECK_NEAR(h_rep[i], 0.5 * t[i] * t[i] * keel::exp(-2.0 * t[i]), 1e-12);
+        }
+
+        // Improper TF (direct feedthrough omitted per reference behavior): (s) / (s + 1) = 1 - 1/(s+1) -> -exp(-t)
+        const c64 bc[2] = {c64(1.0, 0.0), c64(0.0, 0.0)};
+        const c64 ac[2] = {c64(1.0, 0.0), c64(1.0, 0.0)};
+        c64 hc[4]{};
+        CHECK(sig::analog_impulse_response(ArrayRef<c64>(bc, 2), ArrayRef<c64>(ac, 2),
+                                           ArrayRef<f64>(t, 4), true,
+                                           MutArrayRef<c64>(hc, 4)).is_ok());
+        for (usize i = 0u; i < 4u; ++i) {
+            CHECK_NEAR(hc[i].real(), -keel::exp(-t[i]), 1e-12);
+            CHECK_NEAR(hc[i].imag(), 0.0, 1e-15);
+        }
+
+        // Complex-coefficient TF: 1 / (s + 1 - i) -> exp((-1 + i) * t)
+        const c64 bcx[1] = {c64(1.0, 0.0)};
+        const c64 acx[2] = {c64(1.0, 0.0), c64(1.0, -1.0)};
+        c64 hcx[4]{};
+        CHECK(sig::analog_impulse_response(ArrayRef<c64>(bcx, 1), ArrayRef<c64>(acx, 2),
+                                           ArrayRef<f64>(t, 4), false,
+                                           MutArrayRef<c64>(hcx, 4)).is_ok());
+        for (usize i = 0u; i < 4u; ++i) {
+            const c64 expected = keel::exp(c64(-1.0, 1.0) * t[i]);
+            CHECK_NEAR(hcx[i].real(), expected.real(), 1e-12);
+            CHECK_NEAR(hcx[i].imag(), expected.imag(), 1e-12);
+        }
+
+        // Mismatched residues/poles rejected
+        CHECK(sig::analog_impulse_from_poles(ArrayRef<c64>(rk_rep, 2), ArrayRef<c64>(pk_rep, 3),
+                                             ArrayRef<f64>(t, 4), true, {},
+                                             MutArrayRef<f64>(h_rep, 4)).code == ErrorCode::InvalidArgument);
+    }
 }
 
 } // namespace

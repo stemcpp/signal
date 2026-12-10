@@ -1747,6 +1747,19 @@ void for_each_roi_slice(ArrayRef<SigRoi> rois, i64 sig_len,
                                         Allocator* alloc = nullptr);
 [[nodiscard]] Result<i32> firtype(ArrayRef<f64> b, f64 tol = 1e-10) noexcept;
 
+// Analog impulse response on time grid `t` from partial-fraction residues/poles or transfer function B(s)/A(s).
+[[nodiscard]] Error analog_impulse_from_poles(ArrayRef<c64> residues, ArrayRef<c64> poles,
+                                              ArrayRef<f64> t, bool real_outputs,
+                                              MutArrayRef<c64> h_out,
+                                              MutArrayRef<f64> h_real_out,
+                                              Allocator* scratch_alloc = nullptr) noexcept;
+[[nodiscard]] Error analog_impulse_response(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<f64> t,
+                                            bool real_inputs, MutArrayRef<c64> h_out,
+                                            Allocator* alloc = nullptr);
+[[nodiscard]] Error analog_impulse_response(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> t,
+                                            MutArrayRef<f64> h_out,
+                                            Allocator* alloc = nullptr);
+
 } // namespace stem::signal
 
 #include "stem/signal_stream.h"

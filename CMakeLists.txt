@@ -36,7 +36,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        b2a0535ab512ae6d363905aad000e6f4dc52f352
+        GIT_TAG        2714eebb64c58fbcd5ca1da3249ca150557042a1
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -107,7 +107,7 @@ if(NOT TARGET stem::interp)
     FetchContent_Declare(
         stem_interp
         GIT_REPOSITORY https://github.com/stemcpp/interp.git
-        GIT_TAG        321a33eb735892f0daf92c43558b92d230aac78d
+        GIT_TAG        0eab5281e4a1bfde6cff5af32fbc8437a77a2e9c
     )
     FetchContent_MakeAvailable(stem_interp)
 endif()
