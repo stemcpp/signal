@@ -810,7 +810,7 @@ Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, Allocator* alloc) 
     i32 dc_l = 0;
     i32 dc_r = 0;
     f64 dummy_f = 0.0;
-    (void)get_tone(0, dc_l, dc_r, dummy_f);
+    keel::discard(get_tone(0, dc_l, dc_r, dummy_f));
     for (i32 k = dc_l; k <= dc_r; ++k) pxx[as<usize>(k)] = 0.0;
 
     const i32 i_fund = argmax_pxx();

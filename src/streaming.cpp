@@ -1378,7 +1378,7 @@ template <typename T>
     requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
 Result<Phasor<T>> Phasor<T>::create(T freq_hz, T fs_hz, T initial_phase,
                                     Allocator* alloc) noexcept {
-    (void)alloc;
+    keel::unused(alloc);
     if (!keel::is_finite(initial_phase)) {
         return ErrorCode::InvalidArgument;
     }
@@ -1438,7 +1438,7 @@ template <typename T>
     requires(keel::IsSame<T, f32> || keel::IsSame<T, f64>)
 Result<SinCosOscillator<T>> SinCosOscillator<T>::create(T freq_hz, T fs_hz, T initial_phase_rad,
                                                         Allocator* alloc) noexcept {
-    (void)alloc;
+    keel::unused(alloc);
     if (!keel::is_finite(initial_phase_rad)) {
         return ErrorCode::InvalidArgument;
     }

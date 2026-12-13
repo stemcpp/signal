@@ -555,7 +555,7 @@ Error biquad_df2t(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2, ArrayRef<f64> x,
                   MutArrayRef<f64> y) noexcept {
     KEEL_TRY_ASSIGN(const BiquadState st,
                     biquad_df2t_state(b0, b1, b2, a1, a2, x, BiquadState{0.0, 0.0}, y));
-    (void)st;
+    keel::unused(st);
     return Error::ok();
 }
 
@@ -563,7 +563,7 @@ Error biquad_df2t(f32 b0, f32 b1, f32 b2, f32 a1, f32 a2, ArrayRef<f32> x,
                   MutArrayRef<f32> y) noexcept {
     KEEL_TRY_ASSIGN(const BiquadStateF32 st,
                     biquad_df2t_state(b0, b1, b2, a1, a2, x, BiquadStateF32{0.0f, 0.0f}, y));
-    (void)st;
+    keel::unused(st);
     return Error::ok();
 }
 

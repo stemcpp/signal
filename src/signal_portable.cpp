@@ -161,12 +161,12 @@ void phasor_fill_kernel(f64& phase, f64 inc, f32* out, usize n) noexcept {
 
 void osc_quad_kernel(f64& re, f64& im, f64 dphi, f64 step_re, f64 step_im, f64* sin_out,
                      f64* cos_out, usize n, u32 mode) noexcept {
-    (void)dphi;
+    keel::unused(dphi);
     scalar_osc_quad(re, im, step_re, step_im, sin_out, cos_out, n, mode);
 }
 void osc_quad_kernel(f64& re, f64& im, f64 dphi, f64 step_re, f64 step_im, f32* sin_out,
                      f32* cos_out, usize n, u32 mode) noexcept {
-    (void)dphi;
+    keel::unused(dphi);
     scalar_osc_quad(re, im, step_re, step_im, sin_out, cos_out, n, mode);
 }
 

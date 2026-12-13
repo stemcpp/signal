@@ -66,7 +66,7 @@ template <typename T>
 void OscQuadImpl(f64& re_io, f64& im_io, f64 dphi, f64 step_re, f64 step_im, T* sin_out,
                  T* cos_out, usize n, u32 mode) noexcept {
     if (n == 0) return;
-    (void)dphi;
+    keel::unused(dphi);
     const hn::CappedTag<T, 16> d;
     const usize lanes = hn::Lanes(d);
     f64 cr = re_io;

@@ -2027,7 +2027,7 @@ Error analog_impulse_from_poles(ArrayRef<c64> residues, ArrayRef<c64> poles, Arr
                                 bool real_outputs, MutArrayRef<c64> h_out,
                                 MutArrayRef<f64> h_real_out,
                                 Allocator* scratch_alloc) noexcept {
-    (void)scratch_alloc;
+    keel::unused(scratch_alloc);
     if (residues.size() != poles.size()) {
         return ErrorCode::InvalidArgument;
     }
