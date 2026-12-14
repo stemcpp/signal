@@ -1648,11 +1648,44 @@ enum class CorrmtxMethod : u8 {
 // Spectral Metrics, pspectrum, Instantaneous Frequency & Vibration Analysis
 // ============================================================================
 
+struct FreqPowerResult {
+    f64 freq = 0.0;
+    f64 power = 0.0;
+};
+
 struct ObwResult {
     f64 bw = 0.0;
     f64 flo = 0.0;
     f64 fhi = 0.0;
     f64 power = 0.0;
+};
+
+struct PowerbwResult {
+    f64 bw = 0.0;
+    f64 flo = 0.0;
+    f64 fhi = 0.0;
+    f64 power = 0.0;
+};
+
+struct SnrResult {
+    f64 snr_db = 0.0;
+    f64 noise_pow_db = 0.0;
+};
+
+struct SinadResult {
+    f64 sinad_db = 0.0;
+    f64 dist_pow_db = 0.0;
+};
+
+struct ThdResult {
+    f64 thd_db = 0.0;
+    Array<f64> harm_pow_db;
+    Array<f64> harm_freq;
+
+    ThdResult() noexcept = default;
+    explicit ThdResult(Allocator* alloc) noexcept : harm_pow_db(alloc), harm_freq(alloc) {}
+    ThdResult(f64 db, Array<f64> hp, Array<f64> hf) noexcept
+        : thd_db(db), harm_pow_db(keel::move(hp)), harm_freq(keel::move(hf)) {}
 };
 
 enum class PspectrumMode : u8 {
@@ -1756,20 +1789,59 @@ struct TsaResult {
         : avg(keel::move(avg_in)), theta(keel::move(theta_in)) {}
 };
 
-// Bandpower from precomputed PSD (rectangular full-range or clipped trapezoidal over [f_lo, f_hi]).
+// Bandpower from precomputed PSD (rectangular full-range or over [f_lo, f_hi]).
 [[nodiscard]] Result<f64> bandpower_psd(ArrayRef<f64> pxx, ArrayRef<f64> f) noexcept;
 [[nodiscard]] Result<f64> bandpower_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, f64 f_lo,
                                         f64 f_hi) noexcept;
+[[nodiscard]] Error bandpower_cols(MatRef<f64> x, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error bandpower_cols(MatRef<c64> x, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error bandpower_time_cols(MatRef<f64> x, f64 fs, f64 f_lo, f64 f_hi,
+                                        MutArrayRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error bandpower_time_cols(MatRef<c64> x, f64 fs, f64 f_lo, f64 f_hi,
+                                        MutArrayRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error bandpower_psd_cols(MatRef<f64> pxx, ArrayRef<f64> f, Optional<f64> f_lo,
+                                       Optional<f64> f_hi, MutArrayRef<f64> out) noexcept;
 
-// Time-series spectral measurements (`fs <= 0` => normalized radian frequency [0, pi]).
+// Time-series & PSD spectral measurements (`fs <= 0` => normalized radian frequency [0, pi]).
 [[nodiscard]] Result<f64> bandpower_time(ArrayRef<f64> x, f64 fs, f64 f_lo, f64 f_hi,
                                          Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> meanfreq_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<FreqPowerResult> meanfreq_psd(ArrayRef<f64> pxx, ArrayRef<f64> f,
+                                                   Optional<f64> f_lo = kNullOpt,
+                                                   Optional<f64> f_hi = kNullOpt) noexcept;
+[[nodiscard]] Result<FreqPowerResult> meanfreq_time_ext(ArrayRef<f64> x, f64 fs,
+                                                        Optional<f64> f_lo = kNullOpt,
+                                                        Optional<f64> f_hi = kNullOpt,
+                                                        Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> medfreq_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<FreqPowerResult> medfreq_psd(ArrayRef<f64> pxx, ArrayRef<f64> f,
+                                                  Optional<f64> f_lo = kNullOpt,
+                                                  Optional<f64> f_hi = kNullOpt,
+                                                  Allocator* alloc = nullptr);
+[[nodiscard]] Result<FreqPowerResult> medfreq_time_ext(ArrayRef<f64> x, f64 fs,
+                                                       Optional<f64> f_lo = kNullOpt,
+                                                       Optional<f64> f_hi = kNullOpt,
+                                                       Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> enbw(ArrayRef<f64> window, f64 fs) noexcept;
 [[nodiscard]] Result<ObwResult> obw_time(ArrayRef<f64> x, f64 fs, f64 pct = 0.99,
                                          Allocator* alloc = nullptr);
+[[nodiscard]] Result<ObwResult> obw_psd(ArrayRef<f64> pxx, ArrayRef<f64> f,
+                                        Optional<f64> f_lo = kNullOpt,
+                                        Optional<f64> f_hi = kNullOpt, f64 pct = 0.99,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<ObwResult> obw_time_ext(ArrayRef<f64> x, f64 fs,
+                                             Optional<f64> f_lo = kNullOpt,
+                                             Optional<f64> f_hi = kNullOpt, f64 pct = 0.99,
+                                             Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> powerbw_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<PowerbwResult> powerbw_psd(ArrayRef<f64> pxx, ArrayRef<f64> f,
+                                                Optional<f64> f_lo = kNullOpt,
+                                                Optional<f64> f_hi = kNullOpt, f64 r_db = 0.0,
+                                                Allocator* alloc = nullptr);
+[[nodiscard]] Result<PowerbwResult> powerbw_time_ext(ArrayRef<f64> x, f64 fs,
+                                                     Optional<f64> f_lo = kNullOpt,
+                                                     Optional<f64> f_hi = kNullOpt, f64 r_db = 0.0,
+                                                     Allocator* alloc = nullptr);
 
 // Spectral shape descriptors.
 [[nodiscard]] Result<f64> spectral_crest(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
@@ -1784,13 +1856,41 @@ struct SfdrFullResult {
     f64 spur_freq = 0.0;
 };
 
-// Harmonic distortion / SNR family (Kaiser beta=38 periodogram).
+// Harmonic distortion / SNR family (Kaiser beta=38 periodogram, time & PSD/power modes).
 [[nodiscard]] Result<f64> snr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SnrResult> snr_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                                        i32 n_harm = 6, bool aliased = false,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<SnrResult> snr_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 rbw,
+                                          i32 n_harm = 6, bool aliased = false,
+                                          Allocator* alloc = nullptr);
+[[nodiscard]] Result<SnrResult> snr_time_ext(ArrayRef<f64> x, f64 fs, i32 n_harm = 6,
+                                             bool aliased = false, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> sinad_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SinadResult> sinad_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                                            Allocator* alloc = nullptr);
+[[nodiscard]] Result<SinadResult> sinad_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 rbw,
+                                              Allocator* alloc = nullptr);
+[[nodiscard]] Result<SinadResult> sinad_time_ext(ArrayRef<f64> x, f64 fs,
+                                                 Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> thd_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ThdResult> thd_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                                        i32 n_harm = 6, bool aliased = false,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<ThdResult> thd_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 rbw,
+                                          i32 n_harm = 6, bool aliased = false,
+                                          Allocator* alloc = nullptr);
+[[nodiscard]] Result<ThdResult> thd_time_ext(ArrayRef<f64> x, f64 fs, i32 n_harm = 6,
+                                             bool aliased = false, Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<SfdrFullResult> sfdr_full_time(ArrayRef<f64> x, f64 fs,
                                                     Allocator* alloc = nullptr);
+[[nodiscard]] Result<SfdrFullResult> sfdr_full_time_msd(ArrayRef<f64> x, f64 fs,
+                                                        f64 min_spur_dist,
+                                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<SfdrFullResult> sfdr_power(ArrayRef<f64> sxx, ArrayRef<f64> f,
+                                                f64 min_spur_dist = 0.0,
+                                                Allocator* alloc = nullptr);
 
 // Zoom-CZT power spectrum & spectrogram (`x` is `n_samples x n_channels` column-major).
 [[nodiscard]] Result<PspectrumResult> pspectrum(MatRef<f64> x, const PspectrumOptions& opts = {},

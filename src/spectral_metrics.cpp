@@ -28,49 +28,89 @@ Error compute_psd_rect(ArrayRef<f64> x, f64 fs, PsdPair& out, Allocator* alloc) 
     return periodogram(x, {}, n, eff_fs, out.pxx.as_mut_ref(), out.f.as_mut_ref(), alloc);
 }
 
-f64 integrate_trapz_band(ArrayRef<f64> p, ArrayRef<f64> f, f64 f_lo, f64 f_hi) noexcept {
-    const usize n = p.size();
-    if (n < 2) return 0.0;
-    if (f_lo > f_hi) keel::swap(f_lo, f_hi);
-    f64 s = 0.0;
-    for (usize i = 0; i + 1 < n; ++i) {
-        f64 a = f[i];
-        f64 b = f[i + 1];
-        if (b <= f_lo) continue;
-        if (a >= f_hi) break;
-        if (!(b > a)) continue;
-        f64 pa = p[i];
-        f64 pb = p[i + 1];
-        if (a < f_lo) {
-            const f64 t = (f_lo - a) / (b - a);
-            pa = pa + t * (pb - pa);
-            a = f_lo;
-        }
-        if (b > f_hi) {
-            const f64 t = (f_hi - f[i]) / (f[i + 1] - f[i]);
-            pb = p[i] + t * (p[i + 1] - p[i]);
-            b = f_hi;
-        }
-        s += 0.5 * (pa + pb) * (b - a);
-    }
-    return s;
+f64 rect_width(ArrayRef<f64> f, usize i) noexcept {
+    const usize n = f.size();
+    if (n < 2u) return 0.0;
+    if (i == 0u) return f[1] - f[0];
+    if (i + 1u == n) return f[n - 1u] - f[n - 2u];
+    return 0.5 * (f[i + 1u] - f[i - 1u]);
 }
+
+bool validate_freq_vec(ArrayRef<f64> f) noexcept {
+    const usize n = f.size();
+    if (n < 2u) return false;
+    for (usize i = 0u; i < n; ++i) {
+        if (!keel::is_finite(f[i])) return false;
+        if (i > 0u && !(f[i] > f[i - 1u])) return false;
+    }
+    return true;
+}
+
+bool validate_freq_band(ArrayRef<f64> f, Optional<f64> f_lo, Optional<f64> f_hi) noexcept {
+    if (f_lo.has_value() != f_hi.has_value()) return false;
+    if (!f_lo.has_value()) return true;
+    const f64 lo = *f_lo;
+    const f64 hi = *f_hi;
+    return keel::is_finite(lo) && keel::is_finite(hi) && lo < hi &&
+           lo >= f[0] && hi <= f[f.size() - 1u];
+}
+
+struct CumPower {
+    Array<f64> edges;
+    Array<f64> cum;
+
+    CumPower(ArrayRef<f64> pxx, ArrayRef<f64> f, Allocator* alloc)
+        : edges(pxx.size() + 1u, 0.0, alloc), cum(pxx.size() + 1u, 0.0, alloc) {
+        const usize n = pxx.size();
+        edges[0] = f[0] - 0.5 * (f[1] - f[0]);
+        for (usize i = 1u; i < n; ++i) edges[i] = 0.5 * (f[i - 1u] + f[i]);
+        edges[n] = f[n - 1u] + 0.5 * (f[n - 1u] - f[n - 2u]);
+        cum[0] = 0.0;
+        for (usize i = 0u; i < n; ++i) {
+            cum[i + 1u] = cum[i] + pxx[i] * (edges[i + 1u] - edges[i]);
+        }
+    }
+
+    f64 total() const noexcept { return cum.empty() ? 0.0 : cum[cum.size() - 1u]; }
+
+    f64 interp_cum(f64 fq) const noexcept {
+        const usize n1 = edges.size();
+        if (n1 < 2u) return 0.0;
+        if (fq <= edges[0]) return cum[0];
+        if (fq >= edges[n1 - 1u]) return cum[n1 - 1u];
+        usize lo = 0u;
+        usize hi = n1 - 1u;
+        while (lo + 1u < hi) {
+            const usize mid = lo + (hi - lo) / 2u;
+            if (edges[mid] <= fq) lo = mid;
+            else hi = mid;
+        }
+        const f64 de = edges[lo + 1u] - edges[lo];
+        const f64 t = (de > 0.0) ? ((fq - edges[lo]) / de) : 0.0;
+        return cum[lo] + t * (cum[lo + 1u] - cum[lo]);
+    }
+
+    f64 inv_cum(f64 target) const noexcept {
+        const usize n1 = edges.size();
+        if (n1 < 2u) return 0.0;
+        if (target <= cum[0]) return edges[0];
+        if (target >= cum[n1 - 1u]) return edges[n1 - 1u];
+        for (usize i = 1u; i < n1; ++i) {
+            if (cum[i] >= target) {
+                const f64 dc = cum[i] - cum[i - 1u];
+                const f64 t = (dc > 0.0) ? ((target - cum[i - 1u]) / dc) : 0.0;
+                return edges[i - 1u] + t * (edges[i] - edges[i - 1u]);
+            }
+        }
+        return edges[n1 - 1u];
+    }
+};
 
 f64 integrate_rect_full(ArrayRef<f64> p, ArrayRef<f64> f) noexcept {
     const usize n = p.size();
     if (n < 2) return 0.0;
     f64 total = 0.0;
-    for (usize i = 0; i < n; ++i) {
-        f64 w = 0.0;
-        if (i == 0) {
-            w = f[1] - f[0];
-        } else if (i + 1 == n) {
-            w = f[n - 1] - f[n - 2];
-        } else {
-            w = 0.5 * (f[i + 1] - f[i - 1]);
-        }
-        total += p[i] * w;
-    }
+    for (usize i = 0; i < n; ++i) total += p[i] * rect_width(f, i);
     return total;
 }
 
@@ -92,17 +132,7 @@ f64 integrate_rect_band(ArrayRef<f64> p, ArrayRef<f64> f, f64 f_lo, f64 f_hi) no
     }
     if (idx2 < idx1) idx2 = idx1;
     f64 total = 0.0;
-    for (usize i = idx1; i <= idx2; ++i) {
-        f64 w = 0.0;
-        if (i == 0u) {
-            w = f[1] - f[0];
-        } else if (i + 1u == n) {
-            w = f[n - 1u] - f[n - 2u];
-        } else {
-            w = 0.5 * (f[i + 1u] - f[i - 1u]);
-        }
-        total += p[i] * w;
-    }
+    for (usize i = idx1; i <= idx2; ++i) total += p[i] * rect_width(f, i);
     return total;
 }
 
@@ -134,107 +164,172 @@ PsdMoments compute_psd_moments(ArrayRef<f64> p, ArrayRef<f64> f) noexcept {
     return {sum_p, mean, var / sum_p, m3 / sum_p, m4 / sum_p};
 }
 
-constexpr usize next_pow2_min256(usize n) noexcept {
-    usize p = 256;
-    while (p < n && p <= (Limits<usize>::kMax >> 1)) p <<= 1;
-    return p;
-}
-
-Error compute_psd_kaiser(ArrayRef<f64> x, f64 fs, PsdPair& out, Allocator* alloc) {
-    const usize n = x.size();
-    if (n == 0) {
-        out.pxx = Array<f64>(alloc);
-        out.f = Array<f64>(alloc);
-        return Error::ok();
-    }
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> win(n, 0.0, scratch.allocator());
-    KEEL_TRY(kaiser(38.0, win.as_mut_ref()));
-    const usize nfft = next_pow2_min256(n);
-    const usize nbins = nfft / 2 + 1;
-    out.pxx = Array<f64>(nbins, 0.0, alloc);
-    out.f = Array<f64>(nbins, 0.0, alloc);
-    KEEL_TRY(periodogram(x, win.as_ref(), nfft, kTau, out.pxx.as_mut_ref(), out.f.as_mut_ref(),
-                         scratch.allocator()));
-
-    if (fs > 0.0) {
-        const f64 f_scale = fs / kTau;
-        const f64 p_scale = as<f64>(nfft) / fs;
-        for (usize i = 0; i < nbins; ++i) {
-            out.f[i] *= f_scale;
-            out.pxx[i] *= p_scale;
-        }
-    } else {
-        const f64 p_scale = as<f64>(nfft) / kTau;
-        for (usize i = 0; i < nbins; ++i) {
-            out.pxx[i] *= p_scale;
-        }
-    }
-    return Error::ok();
-}
-
-constexpr i32 kSkirtBins = 8;
-constexpr i32 kHarmonics = 6;
-constexpr i32 kDcBins = 8;
-
-struct HarmonicAnalysis {
-    f64 p_sig = 0.0;
-    f64 p_harm = 0.0;
-    f64 p_noise = 0.0;
-    f64 p_spur_max = 0.0;
-    i32 f0_bin = 0;
+struct ToneInfo {
+    f64 power = 0.0;
+    f64 freq = 0.0;
+    isize i_l = -1;
+    isize i_r = -1;
 };
 
-HarmonicAnalysis analyse_harmonics(ArrayRef<f64> p, Allocator* scratch_alloc) {
-    const i32 nbins = as<i32>(p.size());
-    HarmonicAnalysis r{};
-    if (nbins < 2) return r;
+ToneInfo get_tone_from_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                           isize fixed_idx, Optional<f64> f_target) noexcept {
+    const f64 qnan = Limits<f64>::quiet_nan();
+    const usize n = pxx.size();
+    if (n < 2u) return {qnan, qnan, -1, -1};
 
-    i32 pk = kDcBins;
-    f64 pk_v = -1.0;
-    for (i32 i = kDcBins; i < nbins; ++i) {
-        if (p[as<usize>(i)] > pk_v) {
-            pk_v = p[as<usize>(i)];
-            pk = i;
+    usize idx_tone = 0u;
+    if (f_target.has_value()) {
+        usize nearest = 0u;
+        f64 best_d = keel::abs(f[0] - *f_target);
+        for (usize i = 1u; i < n; ++i) {
+            const f64 d = keel::abs(f[i] - *f_target);
+            if (d < best_d) {
+                best_d = d;
+                nearest = i;
+            }
         }
-    }
-    r.f0_bin = pk;
-    const i32 f0 = pk;
-
-    Array<u8> mark(as<usize>(nbins), u8{0}, scratch_alloc);
-    for (i32 j = keel::max(i32{0}, f0 - kSkirtBins); j < keel::min(nbins, f0 + kSkirtBins + 1);
-         ++j) {
-        mark[as<usize>(j)] = 1;
-    }
-    for (i32 h = 2; h <= kHarmonics; ++h) {
-        const i32 bin = h * f0;
-        if (bin >= nbins) break;
-        for (i32 j = keel::max(i32{0}, bin - kSkirtBins);
-             j < keel::min(nbins, bin + kSkirtBins + 1); ++j) {
-            if (mark[as<usize>(j)] == 0) mark[as<usize>(j)] = 2;
+        const usize lo = (nearest > 0u) ? (nearest - 1u) : 0u;
+        const usize hi = keel::min(n - 1u, nearest + 1u);
+        bool found = false;
+        f64 best_p = -Limits<f64>::infinity();
+        for (usize k = lo; k <= hi; ++k) {
+            if (!keel::is_nan(pxx[k]) && (!found || pxx[k] > best_p)) {
+                best_p = pxx[k];
+                idx_tone = k;
+                found = true;
+            }
         }
-    }
-
-    for (i32 i = 0; i < nbins; ++i) {
-        const usize ui = as<usize>(i);
-        if (i < kDcBins && mark[ui] == 0) continue;
-        if (mark[ui] == 1) {
-            r.p_sig += p[ui];
-        } else if (mark[ui] == 2) {
-            r.p_harm += p[ui];
-        } else {
-            r.p_noise += p[ui];
-        }
+        if (!found) return {qnan, qnan, -1, -1};
+    } else {
+        if (fixed_idx < 0 || as<usize>(fixed_idx) >= n) return {qnan, qnan, -1, -1};
+        idx_tone = as<usize>(fixed_idx);
+        if (keel::is_nan(pxx[idx_tone])) return {qnan, qnan, -1, -1};
     }
 
-    for (i32 i = 1; i + 1 < nbins; ++i) {
-        const usize ui = as<usize>(i);
-        if (mark[ui] == 1 || i < kDcBins) continue;
-        if (p[ui] >= p[ui - 1] && p[ui] >= p[ui + 1] && p[ui] > r.p_spur_max) {
-            r.p_spur_max = p[ui];
+    isize i_l = as<isize>(idx_tone) - 1;
+    while (i_l >= 0 && !keel::is_nan(pxx[as<usize>(i_l)]) &&
+           pxx[as<usize>(i_l)] <= pxx[as<usize>(i_l + 1)]) {
+        --i_l;
+    }
+    ++i_l;
+
+    isize i_r = as<isize>(idx_tone) + 1;
+    while (i_r < as<isize>(n) && !keel::is_nan(pxx[as<usize>(i_r)]) &&
+           pxx[as<usize>(i_r - 1)] >= pxx[as<usize>(i_r)]) {
+        ++i_r;
+    }
+    --i_r;
+
+    f64 power = 0.0;
+    f64 f_num = 0.0;
+    if (i_l < i_r) {
+        const usize len = as<usize>(i_r - i_l + 1);
+        const ArrayRef<f64> f_sub(f.data() + as<usize>(i_l), len);
+        for (usize k = 0u; k < len; ++k) {
+            const usize idx = as<usize>(i_l) + k;
+            const f64 dp = pxx[idx] * rect_width(f_sub, k);
+            power += dp;
+            f_num += f[idx] * dp;
+        }
+    } else {
+        const f64 df = (f[n - 1u] - f[0]) / as<f64>(n - 1u);
+        power = pxx[as<usize>(i_r)] * df;
+        f_num = f[as<usize>(i_r)] * power;
+    }
+    f64 f_est = (power > 0.0) ? (f_num / power) : f[idx_tone];
+    if (rbw.has_value() && power < (*rbw) * pxx[idx_tone]) {
+        power = (*rbw) * pxx[idx_tone];
+        f_est = f[idx_tone];
+    }
+    return {power, f_est, i_l, i_r};
+}
+
+f64 compute_noise_power(ArrayRef<f64> p_rem, ArrayRef<f64> pxx_in, ArrayRef<f64> f,
+                        Allocator* scratch_alloc) {
+    const usize n = p_rem.size();
+    Array<f64> vals(scratch_alloc);
+    vals.reserve(n);
+    for (usize i = 0u; i < n; ++i) {
+        if (!keel::is_nan(p_rem[i])) vals.push_back(p_rem[i]);
+    }
+    f64 med = 0.0;
+    if (!vals.empty()) {
+        keel::sort(vals);
+        const usize m = vals.size();
+        med = ((m & 1u) != 0u) ? vals[m / 2u] : (0.5 * (vals[m / 2u - 1u] + vals[m / 2u]));
+    }
+    f64 total = 0.0;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = keel::is_nan(p_rem[i]) ? keel::min(pxx_in[i], med) : p_rem[i];
+        total += v * rect_width(f, i);
+    }
+    return total;
+}
+
+Error compute_distortion_psd(ArrayRef<f64> x, f64 fs, PsdPair& out, f64& rbw_out,
+                             Allocator* alloc) {
+    const usize n = x.size();
+    if (n < 2u) return ErrorCode::InvalidArgument;
+    const f64 fs_eff = (fs > 0.0) ? fs : 1.0;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    f64 mean_x = 0.0;
+    for (usize i = 0u; i < n; ++i) mean_x += x[i];
+    mean_x /= as<f64>(n);
+    Array<f64> x0(n, 0.0, scratch.allocator());
+    for (usize i = 0u; i < n; ++i) x0[i] = x[i] - mean_x;
+    Array<f64> win(n, 0.0, scratch.allocator());
+    KEEL_TRY(kaiser(38.0, win.as_mut_ref()));
+    KEEL_TRY_ASSIGN(rbw_out, enbw(win.as_ref(), fs_eff));
+    const usize nbins = n / 2u + 1u;
+    out.pxx = Array<f64>(nbins, 0.0, alloc);
+    out.f = Array<f64>(nbins, 0.0, alloc);
+    return periodogram(x0.as_ref(), win.as_ref(), n, fs_eff,
+                       out.pxx.as_mut_ref(), out.f.as_mut_ref(), scratch.allocator());
+}
+
+struct DistortionSetup {
+    Array<f64> p_work;
+    Array<f64> p_rem;
+    ToneInfo fund;
+};
+
+Result<DistortionSetup> prepare_distortion(ArrayRef<f64> pxx_in, ArrayRef<f64> f,
+                                           Optional<f64> rbw, Allocator* alloc) {
+    const usize n = pxx_in.size();
+    if (pxx_in.size() != f.size() || !validate_freq_vec(f)) return ErrorCode::InvalidArgument;
+    if (rbw.has_value() && (!keel::is_finite(*rbw) || !(*rbw > 0.0))) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 qnan = Limits<f64>::quiet_nan();
+    Array<f64> p_work(pxx_in, alloc);
+    if (f[0] == 0.0) {
+        ArenaTemp scratch = keel::get_scratch(alloc);
+        Array<f64> p_dc(pxx_in, scratch.allocator());
+        p_dc[0] *= 2.0;
+        const ToneInfo dc = get_tone_from_psd(p_dc.as_ref(), f, rbw, -1, 0.0);
+        if (dc.i_l >= 0) {
+            for (isize k = dc.i_l; k <= dc.i_r; ++k) p_work[as<usize>(k)] = qnan;
         }
     }
-    return r;
+
+    bool found = false;
+    usize i_fund = 0u;
+    f64 best_p = -Limits<f64>::infinity();
+    for (usize i = 0u; i < n; ++i) {
+        if (!keel::is_nan(p_work[i]) && (!found || p_work[i] > best_p)) {
+            best_p = p_work[i];
+            i_fund = i;
+            found = true;
+        }
+    }
+    if (!found) return ErrorCode::InvalidArgument;
+
+    const ToneInfo fund = get_tone_from_psd(p_work.as_ref(), f, rbw, as<isize>(i_fund), kNullOpt);
+    Array<f64> p_rem(p_work.as_ref(), alloc);
+    if (fund.i_l >= 0) {
+        for (isize k = fund.i_l; k <= fund.i_r; ++k) p_rem[as<usize>(k)] = qnan;
+    }
+    return DistortionSetup{keel::move(p_work), keel::move(p_rem), fund};
 }
 
 inline f64 safe_db(f64 num, f64 den) noexcept {
@@ -500,54 +595,156 @@ Result<f64> bandpower_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, f64 f_lo, f64 f_hi
     return integrate_rect_band(pxx, f, f_lo, f_hi);
 }
 
+Error bandpower_cols(MatRef<f64> x, MutArrayRef<f64> out) noexcept {
+    const usize r = x.rows();
+    const usize c = x.cols();
+    if (out.size() != c) return ErrorCode::InvalidArgument;
+    for (usize j = 0u; j < c; ++j) {
+        const f64* col = x.data() + j * r;
+        f64 s = 0.0;
+        for (usize i = 0u; i < r; ++i) s += col[i] * col[i];
+        out[j] = (r > 0u) ? (s / as<f64>(r)) : 0.0;
+    }
+    return Error::ok();
+}
+
+Error bandpower_cols(MatRef<c64> x, MutArrayRef<f64> out) noexcept {
+    const usize r = x.rows();
+    const usize c = x.cols();
+    if (out.size() != c) return ErrorCode::InvalidArgument;
+    for (usize j = 0u; j < c; ++j) {
+        const c64* col = x.data() + j * r;
+        f64 s = 0.0;
+        for (usize i = 0u; i < r; ++i) s += keel::norm(col[i]);
+        out[j] = (r > 0u) ? (s / as<f64>(r)) : 0.0;
+    }
+    return Error::ok();
+}
+
+Error bandpower_time_cols(MatRef<f64> x, f64 fs, f64 f_lo, f64 f_hi, MutArrayRef<f64> out,
+                          Allocator* alloc) {
+    const usize n = x.rows();
+    const usize c = x.cols();
+    if (n < 2u || out.size() != c) return ErrorCode::InvalidArgument;
+    const f64 eff_fs = (fs > 0.0) ? fs : kTau;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> win(n, 0.0, scratch.allocator());
+    hamming(win.as_mut_ref());
+    const usize nbins = n / 2u + 1u;
+    Array<f64> pxx(nbins, 0.0, scratch.allocator());
+    Array<f64> f(nbins, 0.0, scratch.allocator());
+    for (usize j = 0u; j < c; ++j) {
+        ArrayRef<f64> col(x.data() + j * n, n);
+        KEEL_TRY(periodogram(col, win.as_ref(), n, eff_fs, pxx.as_mut_ref(), f.as_mut_ref(),
+                             scratch.allocator()));
+        out[j] = integrate_rect_band(pxx.as_ref(), f.as_ref(), f_lo, f_hi);
+    }
+    return Error::ok();
+}
+
+Error bandpower_time_cols(MatRef<c64> x, f64 fs, f64 f_lo, f64 f_hi, MutArrayRef<f64> out,
+                          Allocator* alloc) {
+    const usize n = x.rows();
+    const usize c = x.cols();
+    if (n < 2u || out.size() != c) return ErrorCode::InvalidArgument;
+    const f64 eff_fs = (fs > 0.0) ? fs : kTau;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> win(n, 0.0, scratch.allocator());
+    hamming(win.as_mut_ref());
+    Array<f64> pxx(n, 0.0, scratch.allocator());
+    Array<f64> f(n, 0.0, scratch.allocator());
+    for (usize j = 0u; j < c; ++j) {
+        ArrayRef<c64> col(x.data() + j * n, n);
+        KEEL_TRY(periodogram(col, win.as_ref(), n, eff_fs, pxx.as_mut_ref(), f.as_mut_ref(),
+                             scratch.allocator()));
+        out[j] = integrate_rect_band(pxx.as_ref(), f.as_ref(), f_lo, f_hi);
+    }
+    return Error::ok();
+}
+
+Error bandpower_psd_cols(MatRef<f64> pxx, ArrayRef<f64> f, Optional<f64> f_lo, Optional<f64> f_hi,
+                         MutArrayRef<f64> out) noexcept {
+    const usize nf = pxx.rows();
+    const usize c = pxx.cols();
+    if (nf != f.size() || !validate_freq_vec(f) || out.size() != c ||
+        !validate_freq_band(f, f_lo, f_hi)) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize j = 0u; j < c; ++j) {
+        ArrayRef<f64> col(pxx.data() + j * nf, nf);
+        out[j] = f_lo.has_value() ? integrate_rect_band(col, f, *f_lo, *f_hi)
+                                  : integrate_rect_full(col, f);
+    }
+    return Error::ok();
+}
+
 Result<f64> bandpower_time(ArrayRef<f64> x, f64 fs, f64 f_lo, f64 f_hi, Allocator* alloc) {
+    f64 out = 0.0;
+    KEEL_TRY(bandpower_time_cols(MatRef<f64>(x, x.size(), 1u), fs, f_lo, f_hi,
+                                 MutArrayRef<f64>(&out, 1u), alloc));
+    return out;
+}
+
+Result<FreqPowerResult> meanfreq_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> f_lo,
+                                     Optional<f64> f_hi) noexcept {
+    const usize n = pxx.size();
+    if (f.size() != n || !validate_freq_vec(f) || !validate_freq_band(f, f_lo, f_hi)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool has_range = f_lo.has_value();
+    f64 power = 0.0;
+    f64 f_num = 0.0;
+    for (usize i = 0u; i < n; ++i) {
+        if (has_range && (f[i] < *f_lo || f[i] > *f_hi)) continue;
+        const f64 dp = pxx[i] * rect_width(f, i);
+        power += dp;
+        f_num += f[i] * dp;
+    }
+    const f64 qnan = Limits<f64>::quiet_nan();
+    return FreqPowerResult{(power > 0.0) ? (f_num / power) : qnan, power};
+}
+
+Result<FreqPowerResult> meanfreq_time_ext(ArrayRef<f64> x, f64 fs, Optional<f64> f_lo,
+                                          Optional<f64> f_hi, Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     PsdPair p;
     KEEL_TRY(compute_psd_rect(x, fs, p, scratch.allocator()));
-    return integrate_trapz_band(p.pxx.as_ref(), p.f.as_ref(), f_lo, f_hi);
+    return meanfreq_psd(p.pxx.as_ref(), p.f.as_ref(), f_lo, f_hi);
 }
 
 Result<f64> meanfreq_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const FreqPowerResult r,
+                    meanfreq_time_ext(x, fs, kNullOpt, kNullOpt, alloc));
+    return r.freq;
+}
+
+Result<FreqPowerResult> medfreq_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> f_lo,
+                                    Optional<f64> f_hi, Allocator* alloc) {
+    const usize n = pxx.size();
+    if (f.size() != n || !validate_freq_vec(f) || !validate_freq_band(f, f_lo, f_hi)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    CumPower cp(pxx, f, scratch.allocator());
+    const f64 c_lo = f_lo.has_value() ? cp.interp_cum(*f_lo) : 0.0;
+    const f64 c_hi = f_hi.has_value() ? cp.interp_cum(*f_hi) : cp.total();
+    const f64 power = c_hi - c_lo;
+    const f64 qnan = Limits<f64>::quiet_nan();
+    return FreqPowerResult{(power > 0.0) ? cp.inv_cum(c_lo + 0.5 * power) : qnan, power};
+}
+
+Result<FreqPowerResult> medfreq_time_ext(ArrayRef<f64> x, f64 fs, Optional<f64> f_lo,
+                                         Optional<f64> f_hi, Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     PsdPair p;
     KEEL_TRY(compute_psd_rect(x, fs, p, scratch.allocator()));
-    f64 num = 0.0;
-    f64 den = 0.0;
-    for (usize i = 0; i + 1 < p.f.size(); ++i) {
-        const f64 df = p.f[i + 1] - p.f[i];
-        const f64 pmid = 0.5 * (p.pxx[i] + p.pxx[i + 1]);
-        const f64 fmid = 0.5 * (p.f[i] + p.f[i + 1]);
-        num += fmid * pmid * df;
-        den += pmid * df;
-    }
-    return (den > 0.0) ? (num / den) : 0.0;
+    return medfreq_psd(p.pxx.as_ref(), p.f.as_ref(), f_lo, f_hi, scratch.allocator());
 }
 
 Result<f64> medfreq_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    PsdPair p;
-    KEEL_TRY(compute_psd_rect(x, fs, p, scratch.allocator()));
-    const usize n = p.f.size();
-    if (n < 2) {
-        return 0.0;
-    }
-    Array<f64> cum(n, 0.0, scratch.allocator());
-    for (usize i = 1; i < n; ++i) {
-        cum[i] = cum[i - 1] + 0.5 * (p.pxx[i - 1] + p.pxx[i]) * (p.f[i] - p.f[i - 1]);
-    }
-    const f64 total = cum[n - 1];
-    if (total <= 0.0) {
-        return 0.0;
-    }
-    const f64 half = 0.5 * total;
-    for (usize i = 1; i < n; ++i) {
-        if (cum[i] >= half) {
-            const f64 diff = cum[i] - cum[i - 1];
-            const f64 t = (diff > 0.0) ? ((half - cum[i - 1]) / diff) : 0.0;
-            return p.f[i - 1] + t * (p.f[i] - p.f[i - 1]);
-        }
-    }
-    return p.f[n - 1];
+    KEEL_TRY_ASSIGN(const FreqPowerResult r,
+                    medfreq_time_ext(x, fs, kNullOpt, kNullOpt, alloc));
+    return r.freq;
 }
 
 Result<f64> enbw(ArrayRef<f64> window, f64 fs) noexcept {
@@ -567,93 +764,123 @@ Result<f64> enbw(ArrayRef<f64> window, f64 fs) noexcept {
     return bin * eff_fs / as<f64>(n);
 }
 
-Result<ObwResult> obw_time(ArrayRef<f64> x, f64 fs, f64 pct, Allocator* alloc) {
-    if (!keel::is_finite(pct) || !(pct > 0.0 && pct < 1.0)) {
+Result<ObwResult> obw_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> f_lo,
+                          Optional<f64> f_hi, f64 pct, Allocator* alloc) {
+    if (!keel::is_finite(pct) || !(pct > 0.0 && pct < 1.0) || pxx.size() != f.size() ||
+        !validate_freq_vec(f) || !validate_freq_band(f, f_lo, f_hi)) {
         return ErrorCode::InvalidArgument;
     }
-    ObwResult out{};
-    const usize n = x.size();
-    if (n < 2) return out;
-
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<c64> xf(n, c64(0.0, 0.0), scratch.allocator());
-    KEEL_TRY(keel::fft::fft_1d_real(x, xf.as_mut_ref(), scratch.allocator()));
-    const usize n_out = n / 2 + 1;
-    const f64 fs_hz = (fs > 0.0) ? fs : kTau;
-    const f64 df = fs_hz / as<f64>(n);
-
-    Array<f64> p(n_out, 0.0, scratch.allocator());
-    Array<f64> f(n_out, 0.0, scratch.allocator());
-    for (usize k = 0; k < n_out; ++k) {
-        f64 mag2 = keel::norm(xf[k]);
-        if (k > 0 && 2 * k != n) mag2 *= 2.0;
-        p[k] = mag2 / (fs_hz * as<f64>(n));
-        f[k] = as<f64>(k) * df;
-    }
-
-    Array<f64> cum(n_out, 0.0, scratch.allocator());
-    cum[0] = p[0] * df;
-    for (usize i = 1; i < n_out; ++i) cum[i] = cum[i - 1] + p[i] * df;
-    const f64 total = cum[n_out - 1];
-    if (total <= 0.0) return out;
-
-    const f64 p_low = (1.0 - pct) * 0.5 * total;
-    const f64 p_high = (1.0 + pct) * 0.5 * total;
-    auto find_f = [&](f64 target) noexcept {
-        for (usize i = 1; i < n_out; ++i) {
-            if (cum[i] >= target) {
-                const f64 t = (target - cum[i - 1]) / keel::max(cum[i] - cum[i - 1], 1e-300);
-                return f[i - 1] + t * (f[i] - f[i - 1]) + 0.5 * df;
-            }
-        }
-        return f[n_out - 1] + 0.5 * df;
-    };
-    out.flo = find_f(p_low);
-    out.fhi = find_f(p_high);
-    out.bw = out.fhi - out.flo;
-    out.power = pct * total;
-    return out;
+    CumPower cp(pxx, f, scratch.allocator());
+    const f64 c_lo = f_lo.has_value() ? cp.interp_cum(*f_lo) : 0.0;
+    const f64 c_hi = f_hi.has_value() ? cp.interp_cum(*f_hi) : cp.total();
+    const f64 tot = c_hi - c_lo;
+    if (!(tot > 0.0)) return ObwResult{};
+    const f64 flo = cp.inv_cum(c_lo + 0.5 * (1.0 - pct) * tot);
+    const f64 fhi = cp.inv_cum(c_lo + 0.5 * (1.0 + pct) * tot);
+    return ObwResult{fhi - flo, flo, fhi, pct * tot};
 }
 
-Result<f64> powerbw_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+Result<ObwResult> obw_time_ext(ArrayRef<f64> x, f64 fs, Optional<f64> f_lo, Optional<f64> f_hi,
+                               f64 pct, Allocator* alloc) {
+    if (!keel::is_finite(pct) || !(pct > 0.0 && pct < 1.0)) return ErrorCode::InvalidArgument;
+    if (x.size() < 2u) return ObwResult{};
     ArenaTemp scratch = keel::get_scratch(alloc);
     PsdPair p;
     KEEL_TRY(compute_psd_rect(x, fs, p, scratch.allocator()));
-    const usize n = p.f.size();
-    if (n < 2) {
-        return 0.0;
+    return obw_psd(p.pxx.as_ref(), p.f.as_ref(), f_lo, f_hi, pct, scratch.allocator());
+}
+
+Result<ObwResult> obw_time(ArrayRef<f64> x, f64 fs, f64 pct, Allocator* alloc) {
+    return obw_time_ext(x, fs, kNullOpt, kNullOpt, pct, alloc);
+}
+
+Result<PowerbwResult> powerbw_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> f_lo,
+                                  Optional<f64> f_hi, f64 r_db, Allocator* alloc) {
+    const f64 r_use = (r_db > 0.0) ? r_db : (10.0 * keel::log10(2.0));
+    if (!keel::is_finite(r_use) || !(r_use > 0.0) || pxx.size() != f.size() ||
+        !validate_freq_vec(f) || !validate_freq_band(f, f_lo, f_hi)) {
+        return ErrorCode::InvalidArgument;
     }
-    usize pk = 0;
-    f64 pk_v = p.pxx[0];
-    for (usize i = 1; i < n; ++i) {
-        if (p.pxx[i] > pk_v) {
-            pk_v = p.pxx[i];
-            pk = i;
+    const usize n = pxx.size();
+    const f64 qnan = Limits<f64>::quiet_nan();
+    const f64 inf = Limits<f64>::infinity();
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> y(n, -inf, scratch.allocator());
+    for (usize i = 0u; i < n; ++i) {
+        if (pxx[i] > 0.0) y[i] = 10.0 * keel::log10(pxx[i]);
+    }
+
+    usize pk = 0u;
+    f64 ref_db = -inf;
+    if (f_lo.has_value()) {
+        bool found = false;
+        f64 best_p = -inf;
+        f64 p_sum = 0.0;
+        f64 w_sum = 0.0;
+        for (usize i = 0u; i < n; ++i) {
+            if (f[i] < *f_lo || f[i] > *f_hi) continue;
+            const f64 w = rect_width(f, i);
+            p_sum += pxx[i] * w;
+            w_sum += w;
+            if (!found || pxx[i] > best_p) {
+                best_p = pxx[i];
+                pk = i;
+                found = true;
+            }
         }
+        if (!found || !(w_sum > 0.0)) return PowerbwResult{qnan, qnan, qnan, qnan};
+        const f64 mean_psd = p_sum / w_sum;
+        ref_db = (mean_psd > 0.0) ? (10.0 * keel::log10(mean_psd)) : -inf;
+    } else {
+        for (usize i = 1u; i < n; ++i) {
+            if (pxx[i] > pxx[pk]) pk = i;
+        }
+        ref_db = y[pk];
     }
-    const f64 thresh = pk_v * 0.5;
-    auto interp_cross = [&](usize i, usize j) noexcept {
-        const f64 a = p.pxx[i];
-        const f64 b = p.pxx[j];
-        if (a == b) return p.f[i];
-        const f64 t = (thresh - a) / (b - a);
-        return p.f[i] + t * (p.f[j] - p.f[i]);
-    };
-    f64 f_lo = p.f[0];
-    f64 f_hi = p.f[n - 1];
-    for (usize i = pk; i > 0; --i) {
-        if (p.pxx[i - 1] < thresh) {
-            f_lo = interp_cross(i - 1, i);
+
+    const f64 lvl = ref_db - r_use;
+    f64 flo = qnan;
+    for (usize i = pk; i > 0u; --i) {
+        if (y[i - 1u] <= lvl) {
+            const f64 dy = y[i] - y[i - 1u];
+            flo = (dy == 0.0 || !keel::is_finite(y[i - 1u]))
+                      ? f[i - 1u]
+                      : (f[i - 1u] + (lvl - y[i - 1u]) / dy * (f[i] - f[i - 1u]));
             break;
         }
     }
-    for (usize i = pk; i + 1 < n; ++i) {
-        if (p.pxx[i + 1] < thresh) {
-            f_hi = interp_cross(i, i + 1);
+    f64 fhi = qnan;
+    for (usize i = pk; i + 1u < n; ++i) {
+        if (y[i + 1u] <= lvl) {
+            const f64 dy = y[i + 1u] - y[i];
+            fhi = (dy == 0.0 || !keel::is_finite(y[i + 1u]))
+                      ? f[i + 1u]
+                      : (f[i] + (lvl - y[i]) / dy * (f[i + 1u] - f[i]));
             break;
         }
     }
-    return f_hi - f_lo;
+    const f64 bw = fhi - flo;
+    f64 power = qnan;
+    if (keel::is_finite(flo) && keel::is_finite(fhi)) {
+        CumPower cp(pxx, f, scratch.allocator());
+        power = cp.interp_cum(fhi) - cp.interp_cum(flo);
+    }
+    return PowerbwResult{bw, flo, fhi, power};
+}
+
+Result<PowerbwResult> powerbw_time_ext(ArrayRef<f64> x, f64 fs, Optional<f64> f_lo,
+                                       Optional<f64> f_hi, f64 r_db, Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    PsdPair p;
+    KEEL_TRY(compute_psd_rect(x, fs, p, scratch.allocator()));
+    return powerbw_psd(p.pxx.as_ref(), p.f.as_ref(), f_lo, f_hi, r_db, scratch.allocator());
+}
+
+Result<f64> powerbw_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const PowerbwResult r,
+                    powerbw_time_ext(x, fs, kNullOpt, kNullOpt, 0.0, alloc));
+    return r.bw;
 }
 
 Result<f64> spectral_crest(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
@@ -734,28 +961,158 @@ Result<f64> spectral_skewness(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     return (m.var > 0.0) ? (m.m3 / keel::pow(m.var, 1.5)) : 0.0;
 }
 
-Result<f64> snr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+Result<SnrResult> snr_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                          i32 n_harm, bool aliased, Allocator* alloc) {
+    if (n_harm < 1) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(DistortionSetup st, prepare_distortion(pxx, f, rbw, scratch.allocator()));
+    const f64 qnan = Limits<f64>::quiet_nan();
+    const usize n = f.size();
+    const f64 f_nyq = f[n - 1u];
+    const f64 fs_eff = 2.0 * f_nyq;
+    for (i32 h = 2; h <= n_harm; ++h) {
+        f64 fh = as<f64>(h) * st.fund.freq;
+        if (fh > f_nyq) {
+            if (!aliased) continue;
+            fh = keel::fmod(fh, fs_eff);
+            if (fh < 0.0) fh += fs_eff;
+            if (fh > f_nyq) fh = fs_eff - fh;
+        }
+        const ToneInfo hm = get_tone_from_psd(st.p_work.as_ref(), f, rbw, -1, fh);
+        if (hm.i_l >= 0) {
+            for (isize k = hm.i_l; k <= hm.i_r; ++k) st.p_rem[as<usize>(k)] = qnan;
+        }
+    }
+    const f64 p_noise = compute_noise_power(st.p_rem.as_ref(), pxx, f, scratch.allocator());
+    const f64 inf = Limits<f64>::infinity();
+    const f64 np_db = (p_noise > 0.0) ? (10.0 * keel::log10(p_noise)) : -inf;
+    return SnrResult{safe_db(st.fund.power, p_noise), np_db};
+}
+
+Result<SnrResult> snr_time_ext(ArrayRef<f64> x, f64 fs, i32 n_harm, bool aliased,
+                               Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     PsdPair p;
-    KEEL_TRY(compute_psd_kaiser(x, fs, p, scratch.allocator()));
-    const HarmonicAnalysis h = analyse_harmonics(p.pxx.as_ref(), scratch.allocator());
-    return safe_db(h.p_sig, h.p_noise);
+    f64 rbw = 0.0;
+    KEEL_TRY(compute_distortion_psd(x, fs, p, rbw, scratch.allocator()));
+    return snr_psd(p.pxx.as_ref(), p.f.as_ref(), rbw, n_harm, aliased, scratch.allocator());
+}
+
+Result<f64> snr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const SnrResult r, snr_time_ext(x, fs, 6, false, alloc));
+    return r.snr_db;
+}
+
+Result<SinadResult> sinad_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                              Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const DistortionSetup st,
+                    prepare_distortion(pxx, f, rbw, scratch.allocator()));
+    const f64 p_dist = compute_noise_power(st.p_rem.as_ref(), pxx, f, scratch.allocator());
+    const f64 inf = Limits<f64>::infinity();
+    const f64 dp_db = (p_dist > 0.0) ? (10.0 * keel::log10(p_dist)) : -inf;
+    return SinadResult{safe_db(st.fund.power, p_dist), dp_db};
+}
+
+Result<SinadResult> sinad_time_ext(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    PsdPair p;
+    f64 rbw = 0.0;
+    KEEL_TRY(compute_distortion_psd(x, fs, p, rbw, scratch.allocator()));
+    return sinad_psd(p.pxx.as_ref(), p.f.as_ref(), rbw, scratch.allocator());
 }
 
 Result<f64> sinad_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const SinadResult r, sinad_time_ext(x, fs, alloc));
+    return r.sinad_db;
+}
+
+Result<ThdResult> thd_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, Optional<f64> rbw,
+                          i32 n_harm, bool aliased, Allocator* alloc) {
+    if (n_harm < 1) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const DistortionSetup st,
+                    prepare_distortion(pxx, f, rbw, scratch.allocator()));
+    const f64 qnan = Limits<f64>::quiet_nan();
+    const f64 inf = Limits<f64>::infinity();
+    const usize nh = as<usize>(n_harm);
+    Array<f64> hp_db(nh, qnan, alloc);
+    Array<f64> hf(nh, qnan, alloc);
+    hp_db[0] = (st.fund.power > 0.0) ? (10.0 * keel::log10(st.fund.power)) : -inf;
+    hf[0] = st.fund.freq;
+
+    const usize n = f.size();
+    const f64 f_nyq = f[n - 1u];
+    const f64 fs_eff = 2.0 * f_nyq;
+    f64 sum_h = 0.0;
+    for (i32 h = 2; h <= n_harm; ++h) {
+        f64 fh = as<f64>(h) * st.fund.freq;
+        if (fh > f_nyq) {
+            if (!aliased) continue;
+            fh = keel::fmod(fh, fs_eff);
+            if (fh < 0.0) fh += fs_eff;
+            if (fh > f_nyq) fh = fs_eff - fh;
+        }
+        const ToneInfo hm = get_tone_from_psd(st.p_work.as_ref(), f, rbw, -1, fh);
+        const usize idx = as<usize>(h - 1);
+        hf[idx] = hm.freq;
+        if (!keel::is_nan(hm.power)) {
+            hp_db[idx] = (hm.power > 0.0) ? (10.0 * keel::log10(hm.power)) : -inf;
+            sum_h += hm.power;
+        }
+    }
+    const f64 thd_db = (st.fund.power > 0.0)
+                           ? ((sum_h > 0.0) ? (10.0 * keel::log10(sum_h / st.fund.power)) : -inf)
+                           : qnan;
+    return ThdResult{thd_db, keel::move(hp_db), keel::move(hf)};
+}
+
+namespace {
+
+Error scale_power_to_psd(ArrayRef<f64> sxx, f64 rbw, Array<f64>& pxx_out) {
+    if (!keel::is_finite(rbw) || !(rbw > 0.0)) return ErrorCode::InvalidArgument;
+    const f64 inv = 1.0 / rbw;
+    for (usize i = 0u; i < sxx.size(); ++i) pxx_out[i] = sxx[i] * inv;
+    return Error::ok();
+}
+
+} // namespace
+
+Result<SnrResult> snr_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 rbw, i32 n_harm, bool aliased,
+                            Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> pxx(sxx.size(), 0.0, scratch.allocator());
+    KEEL_TRY(scale_power_to_psd(sxx, rbw, pxx));
+    return snr_psd(pxx.as_ref(), f, rbw, n_harm, aliased, scratch.allocator());
+}
+
+Result<SinadResult> sinad_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 rbw, Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> pxx(sxx.size(), 0.0, scratch.allocator());
+    KEEL_TRY(scale_power_to_psd(sxx, rbw, pxx));
+    return sinad_psd(pxx.as_ref(), f, rbw, scratch.allocator());
+}
+
+Result<ThdResult> thd_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 rbw, i32 n_harm, bool aliased,
+                            Allocator* alloc) {
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> pxx(sxx.size(), 0.0, scratch.allocator());
+    KEEL_TRY(scale_power_to_psd(sxx, rbw, pxx));
+    return thd_psd(pxx.as_ref(), f, rbw, n_harm, aliased, alloc);
+}
+
+Result<ThdResult> thd_time_ext(ArrayRef<f64> x, f64 fs, i32 n_harm, bool aliased,
+                               Allocator* alloc) {
     ArenaTemp scratch = keel::get_scratch(alloc);
     PsdPair p;
-    KEEL_TRY(compute_psd_kaiser(x, fs, p, scratch.allocator()));
-    const HarmonicAnalysis h = analyse_harmonics(p.pxx.as_ref(), scratch.allocator());
-    return safe_db(h.p_sig, h.p_noise + h.p_harm);
+    f64 rbw = 0.0;
+    KEEL_TRY(compute_distortion_psd(x, fs, p, rbw, scratch.allocator()));
+    return thd_psd(p.pxx.as_ref(), p.f.as_ref(), rbw, n_harm, aliased, alloc);
 }
 
 Result<f64> thd_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
-    ArenaTemp scratch = keel::get_scratch(alloc);
-    PsdPair p;
-    KEEL_TRY(compute_psd_kaiser(x, fs, p, scratch.allocator()));
-    const HarmonicAnalysis h = analyse_harmonics(p.pxx.as_ref(), scratch.allocator());
-    return safe_db(h.p_harm, h.p_sig);
+    KEEL_TRY_ASSIGN(const ThdResult r, thd_time_ext(x, fs, 6, false, alloc));
+    return r.thd_db;
 }
 
 namespace {
@@ -766,7 +1123,8 @@ struct SfdrTones {
     f64 f_spur = 0.0;
 };
 
-Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, f64 min_spur_dist, Allocator* alloc) {
+    if (!keel::is_finite(min_spur_dist) || min_spur_dist < 0.0) return ErrorCode::InvalidArgument;
     const usize n = x.size();
     ArenaTemp scratch = keel::get_scratch(alloc);
     const f64 fs_eff = (fs > 0.0) ? fs : 1.0;
@@ -794,43 +1152,6 @@ Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, Allocator* alloc) 
         f[k] = as<f64>(k) * df;
     }
 
-    auto get_tone = [&](i32 idx_tone, i32& out_left, i32& out_right, f64& out_freq) noexcept -> f64 {
-        i32 i_l = idx_tone - 1;
-        i32 i_r = idx_tone + 1;
-        while (i_l >= 0 && pxx[as<usize>(i_l)] <= pxx[as<usize>(i_l + 1)]) --i_l;
-        while (i_r < as<i32>(n_bins) && pxx[as<usize>(i_r - 1)] >= pxx[as<usize>(i_r)]) ++i_r;
-        ++i_l;
-        --i_r;
-        out_left = i_l;
-        out_right = i_r;
-        f64 power = 0.0;
-        f64 f_num = 0.0;
-        if (i_l < i_r) {
-            const i32 len = i_r - i_l + 1;
-            for (i32 k = 0; k < len; ++k) {
-                f64 w_bin = 0.0;
-                if (k == 0) {
-                    w_bin = f[as<usize>(i_l + 1)] - f[as<usize>(i_l)];
-                } else if (k + 1 == len) {
-                    w_bin = f[as<usize>(i_r)] - f[as<usize>(i_r - 1)];
-                } else {
-                    w_bin = 0.5 * (f[as<usize>(i_l + k + 1)] - f[as<usize>(i_l + k - 1)]);
-                }
-                const f64 dp = pxx[as<usize>(i_l + k)] * w_bin;
-                power += dp;
-                f_num += f[as<usize>(i_l + k)] * dp;
-            }
-        } else {
-            power = pxx[as<usize>(i_r)] * df;
-            f_num = f[as<usize>(i_r)] * power;
-        }
-        out_freq = (power > 0.0) ? (f_num / power) : f[as<usize>(idx_tone)];
-        if (power < rbw * pxx[as<usize>(idx_tone)]) {
-            power = rbw * pxx[as<usize>(idx_tone)];
-        }
-        return power;
-    };
-
     auto argmax_pxx = [&]() noexcept -> i32 {
         i32 best = 0;
         for (usize i = 1; i < n_bins; ++i) {
@@ -840,17 +1161,17 @@ Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, Allocator* alloc) 
     };
 
     pxx[0] *= 2.0;
-    i32 dc_l = 0;
-    i32 dc_r = 0;
-    f64 dummy_f = 0.0;
-    keel::discard(get_tone(0, dc_l, dc_r, dummy_f));
-    for (i32 k = dc_l; k <= dc_r; ++k) pxx[as<usize>(k)] = 0.0;
+    const ToneInfo dc = get_tone_from_psd(pxx.as_ref(), f.as_ref(), rbw, 0, kNullOpt);
+    for (isize k = dc.i_l; k <= dc.i_r; ++k) pxx[as<usize>(k)] = 0.0;
 
     const i32 i_fund = argmax_pxx();
-    i32 f_l = 0;
-    i32 f_r = 0;
-    const f64 p_fund = get_tone(i_fund, f_l, f_r, dummy_f);
-    for (i32 k = f_l; k <= f_r; ++k) pxx[as<usize>(k)] = 0.0;
+    const ToneInfo fund = get_tone_from_psd(pxx.as_ref(), f.as_ref(), rbw, i_fund, kNullOpt);
+    for (isize k = fund.i_l; k <= fund.i_r; ++k) pxx[as<usize>(k)] = 0.0;
+    if (min_spur_dist > 0.0) {
+        for (usize k = 0u; k < n_bins; ++k) {
+            if (keel::abs(f[k] - fund.freq) < min_spur_dist) pxx[k] = 0.0;
+        }
+    }
 
     const i32 spur_bin = argmax_pxx();
     const i32 i_left_bin = keel::max(i32{0}, spur_bin - 1);
@@ -859,11 +1180,17 @@ Result<SfdrTones> compute_sfdr_tones(ArrayRef<f64> x, f64 fs, Allocator* alloc) 
     for (i32 k = i_left_bin + 1; k <= i_right_bin; ++k) {
         if (pxx[as<usize>(k)] > pxx[as<usize>(i_spur)]) i_spur = k;
     }
-    i32 s_l = 0;
-    i32 s_r = 0;
-    f64 f_spur = 0.0;
-    const f64 p_spur = get_tone(i_spur, s_l, s_r, f_spur);
-    return SfdrTones{p_fund, p_spur, f_spur};
+    const ToneInfo spur = get_tone_from_psd(pxx.as_ref(), f.as_ref(), rbw, i_spur, kNullOpt);
+    return SfdrTones{fund.power, spur.power, spur.freq};
+}
+
+SfdrFullResult to_sfdr_result(const SfdrTones& t) noexcept {
+    const f64 inf = Limits<f64>::infinity();
+    const f64 r_db = (t.p_fund <= 0.0)   ? -inf
+                   : (t.p_spur <= 0.0)   ? inf
+                                         : (10.0 * keel::log10(t.p_fund / t.p_spur));
+    const f64 sp_db = (t.p_spur <= 0.0) ? -inf : (10.0 * keel::log10(t.p_spur));
+    return SfdrFullResult{r_db, sp_db, t.f_spur};
 }
 
 } // namespace
@@ -872,22 +1199,62 @@ Result<f64> sfdr_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
     if (x.size() < 2) {
         return Limits<f64>::quiet_nan();
     }
-    KEEL_TRY_ASSIGN(const SfdrTones t, compute_sfdr_tones(x, fs, alloc));
+    KEEL_TRY_ASSIGN(const SfdrTones t, compute_sfdr_tones(x, fs, 0.0, alloc));
     return safe_db(t.p_fund, t.p_spur);
 }
 
-Result<SfdrFullResult> sfdr_full_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+Result<SfdrFullResult> sfdr_full_time_msd(ArrayRef<f64> x, f64 fs, f64 min_spur_dist,
+                                          Allocator* alloc) {
     if (x.size() < 2) {
         const f64 qnan = Limits<f64>::quiet_nan();
         return SfdrFullResult{qnan, qnan, qnan};
     }
-    KEEL_TRY_ASSIGN(const SfdrTones t, compute_sfdr_tones(x, fs, alloc));
-    const f64 inf = Limits<f64>::infinity();
-    const f64 r_db = (t.p_fund <= 0.0)   ? -inf
-                   : (t.p_spur <= 0.0)   ? inf
-                                         : (10.0 * keel::log10(t.p_fund / t.p_spur));
-    const f64 sp_db = (t.p_spur <= 0.0) ? -inf : (10.0 * keel::log10(t.p_spur));
-    return SfdrFullResult{r_db, sp_db, t.f_spur};
+    KEEL_TRY_ASSIGN(const SfdrTones t, compute_sfdr_tones(x, fs, min_spur_dist, alloc));
+    return to_sfdr_result(t);
+}
+
+Result<SfdrFullResult> sfdr_full_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
+    return sfdr_full_time_msd(x, fs, 0.0, alloc);
+}
+
+Result<SfdrFullResult> sfdr_power(ArrayRef<f64> sxx, ArrayRef<f64> f, f64 min_spur_dist,
+                                  Allocator* alloc) {
+    if (sxx.size() != f.size() || !validate_freq_vec(f) ||
+        !keel::is_finite(min_spur_dist) || min_spur_dist < 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = sxx.size();
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> s(sxx, scratch.allocator());
+    if (f[0] == 0.0) {
+        usize r = 1u;
+        while (r < n && s[r] <= s[r - 1u]) ++r;
+        for (usize k = 0u; k < r; ++k) s[k] = 0.0;
+    }
+    auto argmax_s = [&]() noexcept -> usize {
+        usize best = 0u;
+        for (usize i = 1u; i < n; ++i) {
+            if (s[i] > s[best]) best = i;
+        }
+        return best;
+    };
+    const usize i_f = argmax_s();
+    const f64 p_fund = s[i_f];
+    const f64 f_fund = f[i_f];
+    isize fl = as<isize>(i_f) - 1;
+    while (fl >= 0 && s[as<usize>(fl)] <= s[as<usize>(fl + 1)]) --fl;
+    ++fl;
+    isize fr = as<isize>(i_f) + 1;
+    while (fr < as<isize>(n) && s[as<usize>(fr - 1)] >= s[as<usize>(fr)]) ++fr;
+    --fr;
+    for (isize k = fl; k <= fr; ++k) s[as<usize>(k)] = 0.0;
+    if (min_spur_dist > 0.0) {
+        for (usize k = 0u; k < n; ++k) {
+            if (keel::abs(f[k] - f_fund) < min_spur_dist) s[k] = 0.0;
+        }
+    }
+    const usize i_s = argmax_s();
+    return to_sfdr_result(SfdrTones{p_fund, s[i_s], f[i_s]});
 }
 
 Result<PspectrumResult> pspectrum(MatRef<f64> x, const PspectrumOptions& opts, Allocator* alloc) {
