@@ -1211,9 +1211,11 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
 // N x N column-major DFT matrix W(k, n) = exp(-2*pi*i * k * n / N).
 [[nodiscard]] Error dftmtx(MutMatRef<c64> out) noexcept;
 
-// Type-II Discrete Sine Transform and its inverse (`out.size() >= x.size()`).
+// Type-II Discrete Sine Transform and its inverse (`out.size() >= n_out`).
 [[nodiscard]] Error dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error dst(ArrayRef<f64> x, usize n_out, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error idst(ArrayRef<f64> y, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error idst(ArrayRef<f64> y, usize n_out, MutArrayRef<f64> out) noexcept;
 
 // Real cepstrum and minimum-phase reconstruction.
 [[nodiscard]] Error rceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc = nullptr);
@@ -1222,6 +1224,8 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
 
 // Complex cepstrum (returns circular delay `nd` removed) and inverse complex cepstrum.
 [[nodiscard]] Result<f64> cceps(ArrayRef<f64> x, MutArrayRef<f64> out,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Result<f64> cceps(ArrayRef<f64> x, usize n_fft, MutArrayRef<f64> out,
                                 Allocator* alloc = nullptr);
 [[nodiscard]] Error icceps(ArrayRef<f64> c, MutArrayRef<f64> out, Allocator* alloc = nullptr);
 
@@ -1299,13 +1303,43 @@ struct LevinsonResult {
         : a(keel::move(a_in)), e(e_in), k(keel::move(k_in)) {}
 };
 
+struct LevinsonComplexResult {
+    Array<c64> a;
+    f64 e = 0.0;
+    Array<c64> k;
+
+    LevinsonComplexResult() noexcept = default;
+    explicit LevinsonComplexResult(Allocator* alloc) noexcept : a(alloc), k(alloc) {}
+    LevinsonComplexResult(Array<c64> a_in, f64 e_in, Array<c64> k_in) noexcept
+        : a(keel::move(a_in)), e(e_in), k(keel::move(k_in)) {}
+};
+
 struct RlevinsonResult {
     Array<f64> r;
     Array<f64> k;
+    Array<f64> u;
+    Array<f64> e;
 
     RlevinsonResult() noexcept = default;
-    explicit RlevinsonResult(Allocator* alloc) noexcept : r(alloc), k(alloc) {}
-    RlevinsonResult(Array<f64> r_in, Array<f64> k_in) noexcept : r(keel::move(r_in)), k(keel::move(k_in)) {}
+    explicit RlevinsonResult(Allocator* alloc) noexcept : r(alloc), k(alloc), u(alloc), e(alloc) {}
+    RlevinsonResult(Array<f64> r_in, Array<f64> k_in) noexcept
+        : r(keel::move(r_in)), k(keel::move(k_in)) {}
+    RlevinsonResult(Array<f64> r_in, Array<f64> k_in, Array<f64> u_in, Array<f64> e_in) noexcept
+        : r(keel::move(r_in)), k(keel::move(k_in)), u(keel::move(u_in)), e(keel::move(e_in)) {}
+};
+
+struct RlevinsonComplexResult {
+    Array<c64> r;
+    Array<c64> k;
+    Array<c64> u;
+    Array<f64> e;
+
+    RlevinsonComplexResult() noexcept = default;
+    explicit RlevinsonComplexResult(Allocator* alloc) noexcept
+        : r(alloc), k(alloc), u(alloc), e(alloc) {}
+    RlevinsonComplexResult(Array<c64> r_in, Array<c64> k_in, Array<c64> u_in,
+                           Array<f64> e_in) noexcept
+        : r(keel::move(r_in)), k(keel::move(k_in)), u(keel::move(u_in)), e(keel::move(e_in)) {}
 };
 
 struct ArResult {
@@ -1317,27 +1351,62 @@ struct ArResult {
     ArResult(Array<f64> a_in, f64 e_in) noexcept : a(keel::move(a_in)), e(e_in) {}
 };
 
+struct ArComplexResult {
+    Array<c64> a;
+    f64 e = 0.0;
+
+    ArComplexResult() noexcept = default;
+    explicit ArComplexResult(Allocator* alloc) noexcept : a(alloc) {}
+    ArComplexResult(Array<c64> a_in, f64 e_in) noexcept : a(keel::move(a_in)), e(e_in) {}
+};
+
 // Levinson-Durbin recursion (`order < 0` uses `r.size() - 1`).
 [[nodiscard]] Result<LevinsonResult> levinson(ArrayRef<f64> r, i32 order = -1,
                                               Allocator* alloc = nullptr);
+[[nodiscard]] Result<LevinsonComplexResult> levinson(ArrayRef<c64> r, i32 order = -1,
+                                                     Allocator* alloc = nullptr);
 
-// Step-down reverse Levinson: recover autocorrelation R and reflection coeffs k from (a, efinal).
+// Step-down reverse Levinson: recover autocorrelation R, unit upper-triangular U, k, and e.
 [[nodiscard]] Result<RlevinsonResult> rlevinson(ArrayRef<f64> a, f64 efinal,
                                                 Allocator* alloc = nullptr);
+[[nodiscard]] Result<RlevinsonComplexResult> rlevinson(ArrayRef<c64> a, f64 efinal,
+                                                       Allocator* alloc = nullptr);
 
 // AR model estimation: Yule-Walker, Burg, Covariance, Modified Covariance.
 [[nodiscard]] Result<LevinsonResult> aryule(ArrayRef<f64> x, i32 order,
                                             Allocator* alloc = nullptr);
+[[nodiscard]] Error aryule_cols(MatRef<f64> x, i32 order, MutMatRef<f64> a_out,
+                                MutArrayRef<f64> e_out, MutMatRef<f64> k_out,
+                                Allocator* alloc = nullptr);
 [[nodiscard]] Result<LevinsonResult> arburg(ArrayRef<f64> x, i32 order,
                                             Allocator* alloc = nullptr);
+[[nodiscard]] Result<LevinsonComplexResult> arburg(ArrayRef<c64> x, i32 order,
+                                                   Allocator* alloc = nullptr);
+[[nodiscard]] Error arburg_cols(MatRef<f64> x, i32 order, MutMatRef<f64> a_out,
+                                MutArrayRef<f64> e_out, MutMatRef<f64> k_out,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error arburg_cols(MatRef<c64> x, i32 order, MutMatRef<c64> a_out,
+                                MutArrayRef<f64> e_out, MutMatRef<c64> k_out,
+                                Allocator* alloc = nullptr);
 [[nodiscard]] Result<ArResult> arcov(ArrayRef<f64> x, i32 order, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ArComplexResult> arcov(ArrayRef<c64> x, i32 order, Allocator* alloc = nullptr);
 [[nodiscard]] Result<ArResult> armcov(ArrayRef<f64> x, i32 order, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ArComplexResult> armcov(ArrayRef<c64> x, i32 order,
+                                             Allocator* alloc = nullptr);
 
 // Autocorrelation / reflection / polynomial / inverse-sine / log-area-ratio conversions.
 [[nodiscard]] Error schurrc(ArrayRef<f64> r, MutArrayRef<f64> k_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error schurrc(ArrayRef<f64> r, MutArrayRef<f64> k_out, f64* e_out,
+                            Allocator* alloc = nullptr);
+[[nodiscard]] Error schurrc_cols(MatRef<f64> r, MutMatRef<f64> k_out, MutArrayRef<f64> e_out,
+                                 Allocator* alloc = nullptr);
 [[nodiscard]] Error rc2ac(ArrayRef<f64> k, f64 r0, MutArrayRef<f64> r_out,
                           Allocator* alloc = nullptr);
+[[nodiscard]] Error rc2ac(ArrayRef<c64> k, f64 r0, MutArrayRef<c64> r_out,
+                          Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> poly2rc(ArrayRef<f64> a, f64 efinal, MutArrayRef<f64> k_out,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] Result<f64> poly2rc(ArrayRef<c64> a, f64 efinal, MutArrayRef<c64> k_out,
                                   Allocator* alloc = nullptr);
 [[nodiscard]] Result<f64> rc2poly(ArrayRef<f64> k, f64 r0, MutArrayRef<f64> a_out,
                                   Allocator* alloc = nullptr);
@@ -1353,7 +1422,20 @@ struct ArResult {
                                      Allocator* alloc = nullptr);
 
 // Autocorrelation data matrix X ((N + m) x (m + 1), column-major) with X' * X = R.
+enum class CorrmtxMethod : u8 {
+    Autocorrelation = 0,
+    Prewindowed = 1,
+    Postwindowed = 2,
+    Covariance = 3,
+    Modified = 4,
+};
+
+[[nodiscard]] usize corrmtx_rows(usize n, i32 m, CorrmtxMethod method) noexcept;
 [[nodiscard]] Error corrmtx(ArrayRef<f64> x, i32 m, MutMatRef<f64> out) noexcept;
+[[nodiscard]] Error corrmtx(ArrayRef<f64> x, i32 m, CorrmtxMethod method, MutMatRef<f64> x_out,
+                            MutMatRef<f64> r_out = {}) noexcept;
+[[nodiscard]] Error corrmtx(ArrayRef<c64> x, i32 m, CorrmtxMethod method, MutMatRef<c64> x_out,
+                            MutMatRef<c64> r_out = {}) noexcept;
 
 // Line Spectral Frequencies <-> minimum-phase AR polynomial conversions.
 [[nodiscard]] Error poly2lsf(ArrayRef<f64> a, MutArrayRef<f64> lsf_out,
@@ -1709,6 +1791,12 @@ struct BufferFramesResult {
 [[nodiscard]] Error bitrevorder_elems(ArrayRef<u64> in, MutArrayRef<u64> out) noexcept;
 [[nodiscard]] Error bitrevorder_elems(ArrayRef<c64> in, MutArrayRef<c64> out) noexcept;
 
+[[nodiscard]] Error bitrevorder_slices(ArrayRef<u8> in, usize slice_len, MutArrayRef<u8> out) noexcept;
+[[nodiscard]] Error bitrevorder_slices(ArrayRef<keel::u16> in, usize slice_len, MutArrayRef<keel::u16> out) noexcept;
+[[nodiscard]] Error bitrevorder_slices(ArrayRef<u32> in, usize slice_len, MutArrayRef<u32> out) noexcept;
+[[nodiscard]] Error bitrevorder_slices(ArrayRef<u64> in, usize slice_len, MutArrayRef<u64> out) noexcept;
+[[nodiscard]] Error bitrevorder_slices(ArrayRef<c64> in, usize slice_len, MutArrayRef<c64> out) noexcept;
+
 [[nodiscard]] Error downsample_cols(MatRef<u8> x, usize n, usize phase, MutMatRef<u8> out) noexcept;
 [[nodiscard]] Error downsample_cols(MatRef<keel::u16> x, usize n, usize phase, MutMatRef<keel::u16> out) noexcept;
 [[nodiscard]] Error downsample_cols(MatRef<u32> x, usize n, usize phase, MutMatRef<u32> out) noexcept;
@@ -1798,6 +1886,14 @@ void pack_sos_row(ArrayRef<f64> b, ArrayRef<f64> a, usize row_idx, MutMatRef<f64
                               MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error goertzel(ArrayRef<f64> x, ArrayRef<f64> ind_1based, MutArrayRef<c64> out) noexcept;
 [[nodiscard]] Error goertzel(ArrayRef<c64> x, ArrayRef<f64> ind_1based, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error goertzel_bno(ArrayRef<f64> x, usize b_inner, usize sig_len, usize o_outer,
+                                 ArrayRef<f64> ind_1based, MutArrayRef<c64> out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error goertzel_bno(ArrayRef<c64> x, usize b_inner, usize sig_len, usize o_outer,
+                                 ArrayRef<f64> ind_1based, MutArrayRef<c64> out,
+                                 Allocator* alloc = nullptr);
+void copy_row0(MatRef<f64> x, MutArrayRef<f64> out) noexcept;
+void copy_row0(MatRef<c64> x, MutArrayRef<c64> out) noexcept;
 [[nodiscard]] Error hilbert_slices(ArrayRef<f64> real_all, usize slice_len, usize fft_len,
                                    usize n_slices, MutArrayRef<c64> out, Allocator* alloc = nullptr);
 

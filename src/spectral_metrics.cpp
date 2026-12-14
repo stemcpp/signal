@@ -518,7 +518,7 @@ Result<f64> medfreq_time(ArrayRef<f64> x, f64 fs, Allocator* alloc) {
 }
 
 Result<f64> enbw(ArrayRef<f64> window, f64 fs) noexcept {
-    if (!keel::is_finite(fs)) return ErrorCode::InvalidArgument;
+    if (!keel::is_finite(fs) || fs < 0.0) return ErrorCode::InvalidArgument;
     const usize n = window.size();
     if (n == 0) {
         return 0.0;

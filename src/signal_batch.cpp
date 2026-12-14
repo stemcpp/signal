@@ -68,6 +68,59 @@ Error bitrevorder_impl(ArrayRef<T> in, MutArrayRef<T> out) noexcept {
 }
 
 template <typename T>
+Error bitrevorder_slices_impl(ArrayRef<T> in, usize slice_len, MutArrayRef<T> out) noexcept {
+    const usize total = in.size();
+    if (slice_len == 0u || (slice_len & (slice_len - 1u)) != 0u || out.size() != total ||
+        (total % slice_len) != 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n_slices = total / slice_len;
+    for (usize s = 0u; s < n_slices; ++s) {
+        KEEL_TRY(bitrevorder_impl(in.slice(s * slice_len, slice_len),
+                                 out.slice(s * slice_len, slice_len)));
+    }
+    return Error::ok();
+}
+
+template <typename T>
+Error goertzel_bno_impl(ArrayRef<T> x, usize b_inner, usize sig_len, usize o_outer,
+                        ArrayRef<f64> ind_1based, MutArrayRef<c64> out, Allocator* alloc) {
+    const usize m = ind_1based.size();
+    const usize total_in = b_inner * sig_len * o_outer;
+    const usize total_out = b_inner * m * o_outer;
+    if (x.size() < total_in || out.size() < total_out) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (total_in == 0u || m == 0u) {
+        return Error::ok();
+    }
+    if (b_inner <= 1u) {
+        for (usize o = 0u; o < o_outer; ++o) {
+            KEEL_TRY(goertzel(x.slice(o * sig_len, sig_len), ind_1based,
+                              out.slice(o * m, m)));
+        }
+        return Error::ok();
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> in_fib(sig_len, T{}, scratch.allocator());
+    Array<c64> out_fib(m, c64(0.0, 0.0), scratch.allocator());
+    for (usize o = 0u; o < o_outer; ++o) {
+        const usize in_base = o * sig_len * b_inner;
+        const usize out_base = o * m * b_inner;
+        for (usize b_idx = 0u; b_idx < b_inner; ++b_idx) {
+            for (usize k = 0u; k < sig_len; ++k) {
+                in_fib[k] = x[in_base + k * b_inner + b_idx];
+            }
+            KEEL_TRY(goertzel(in_fib.as_ref(), ind_1based, out_fib.as_mut_ref()));
+            for (usize j = 0u; j < m; ++j) {
+                out[out_base + j * b_inner + b_idx] = out_fib[j];
+            }
+        }
+    }
+    return Error::ok();
+}
+
+template <typename T>
 Error downsample_cols_impl(MatRef<T> x, usize n, usize phase, MutMatRef<T> out) noexcept {
     const usize rows = x.rows();
     const usize cols = x.cols();
@@ -216,6 +269,22 @@ Error bitrevorder_elems(ArrayRef<u64> in, MutArrayRef<u64> out) noexcept {
 }
 Error bitrevorder_elems(ArrayRef<c64> in, MutArrayRef<c64> out) noexcept {
     return bitrevorder_impl(in, out);
+}
+
+Error bitrevorder_slices(ArrayRef<u8> in, usize slice_len, MutArrayRef<u8> out) noexcept {
+    return bitrevorder_slices_impl(in, slice_len, out);
+}
+Error bitrevorder_slices(ArrayRef<u16> in, usize slice_len, MutArrayRef<u16> out) noexcept {
+    return bitrevorder_slices_impl(in, slice_len, out);
+}
+Error bitrevorder_slices(ArrayRef<u32> in, usize slice_len, MutArrayRef<u32> out) noexcept {
+    return bitrevorder_slices_impl(in, slice_len, out);
+}
+Error bitrevorder_slices(ArrayRef<u64> in, usize slice_len, MutArrayRef<u64> out) noexcept {
+    return bitrevorder_slices_impl(in, slice_len, out);
+}
+Error bitrevorder_slices(ArrayRef<c64> in, usize slice_len, MutArrayRef<c64> out) noexcept {
+    return bitrevorder_slices_impl(in, slice_len, out);
 }
 
 Error downsample_cols(MatRef<u8> x, usize n, usize phase, MutMatRef<u8> out) noexcept {
@@ -1092,6 +1161,32 @@ Error goertzel(ArrayRef<c64> x, ArrayRef<f64> ind_1based, MutArrayRef<c64> out) 
         out[k] = goertzel_bin(x, ind_1based[k] - 1.0);
     }
     return Error::ok();
+}
+
+Error goertzel_bno(ArrayRef<f64> x, usize b_inner, usize sig_len, usize o_outer,
+                   ArrayRef<f64> ind_1based, MutArrayRef<c64> out, Allocator* alloc) {
+    return goertzel_bno_impl(x, b_inner, sig_len, o_outer, ind_1based, out, alloc);
+}
+
+Error goertzel_bno(ArrayRef<c64> x, usize b_inner, usize sig_len, usize o_outer,
+                   ArrayRef<f64> ind_1based, MutArrayRef<c64> out, Allocator* alloc) {
+    return goertzel_bno_impl(x, b_inner, sig_len, o_outer, ind_1based, out, alloc);
+}
+
+void copy_row0(MatRef<f64> x, MutArrayRef<f64> out) noexcept {
+    const usize cols = x.cols();
+    if (x.rows() == 0u || out.size() < cols) return;
+    const f64* p = x.data();
+    const usize rows = x.rows();
+    for (usize c = 0u; c < cols; ++c) out[c] = p[c * rows];
+}
+
+void copy_row0(MatRef<c64> x, MutArrayRef<c64> out) noexcept {
+    const usize cols = x.cols();
+    if (x.rows() == 0u || out.size() < cols) return;
+    const c64* p = x.data();
+    const usize rows = x.rows();
+    for (usize c = 0u; c < cols; ++c) out[c] = p[c * rows];
 }
 
 Error hilbert_slices(ArrayRef<f64> real_all, usize slice_len, usize fft_len,

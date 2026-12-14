@@ -117,14 +117,14 @@ Error dftmtx(MutMatRef<c64> out) noexcept {
     return Error::ok();
 }
 
-Error dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
-    const usize n = x.size();
-    if (out.size() < n) return ErrorCode::InvalidArgument;
-    if (n == 0) return Error::ok();
-    const f64 scale = kPi / as<f64>(n + 1);
-    for (usize k = 0; k < n; ++k) {
+Error dst(ArrayRef<f64> x, usize n_out, MutArrayRef<f64> out) noexcept {
+    if (out.size() < n_out) return ErrorCode::InvalidArgument;
+    if (n_out == 0) return Error::ok();
+    const usize m_lim = keel::min(x.size(), n_out);
+    const f64 scale = kPi / as<f64>(n_out + 1);
+    for (usize k = 0; k < n_out; ++k) {
         f64 s = 0.0;
-        for (usize m = 0; m < n; ++m) {
+        for (usize m = 0; m < m_lim; ++m) {
             s += x[m] * keel::sin(scale * as<f64>(m + 1) * as<f64>(k + 1));
         }
         out[k] = s;
@@ -132,13 +132,20 @@ Error dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
     return Error::ok();
 }
 
-Error idst(ArrayRef<f64> y, MutArrayRef<f64> out) noexcept {
-    const usize n = y.size();
-    KEEL_TRY(dst(y, out));
-    if (n == 0) return Error::ok();
-    const f64 scale = 2.0 / as<f64>(n + 1);
-    for (usize i = 0; i < n; ++i) out[i] *= scale;
+Error dst(ArrayRef<f64> x, MutArrayRef<f64> out) noexcept {
+    return dst(x, x.size(), out);
+}
+
+Error idst(ArrayRef<f64> y, usize n_out, MutArrayRef<f64> out) noexcept {
+    KEEL_TRY(dst(y, n_out, out));
+    if (n_out == 0) return Error::ok();
+    const f64 scale = 2.0 / as<f64>(n_out + 1);
+    for (usize i = 0; i < n_out; ++i) out[i] *= scale;
     return Error::ok();
+}
+
+Error idst(ArrayRef<f64> y, MutArrayRef<f64> out) noexcept {
+    return idst(y, y.size(), out);
 }
 
 Error rceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
@@ -224,6 +231,16 @@ Result<f64> cceps(ArrayRef<f64> x, MutArrayRef<f64> out, Allocator* alloc) {
                                         scratch.allocator()));
     for (usize i = 0; i < n; ++i) out[i] = buf[i].real();
     return nd;
+}
+
+Result<f64> cceps(ArrayRef<f64> x, usize n_fft, MutArrayRef<f64> out, Allocator* alloc) {
+    if (out.size() < n_fft) return ErrorCode::InvalidArgument;
+    if (n_fft == 0) return 0.0;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> padded(n_fft, 0.0, scratch.allocator());
+    const usize copy_len = keel::min(x.size(), n_fft);
+    keel::copy_n(x.data(), copy_len, padded.data());
+    return cceps(padded.as_ref(), out, scratch.allocator());
 }
 
 Error icceps(ArrayRef<f64> c, MutArrayRef<f64> out, Allocator* alloc) {
