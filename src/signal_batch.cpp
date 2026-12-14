@@ -1680,7 +1680,8 @@ Result<f64> filternorm_eval(ArrayRef<c64> h_freqz, f64 pnorm) noexcept {
     return keel::sqrt(sum / as<f64>(n));
 }
 
-Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts, Allocator* alloc) {
+template <typename T>
+Result<Array<f64>> freqs_auto_grid_tpl(ArrayRef<T> b, ArrayRef<T> a, i32 npts, Allocator* alloc) {
     if (npts < 2) {
         return ErrorCode::InvalidArgument;
     }
@@ -1734,7 +1735,7 @@ Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts, A
             any_real_dom_zero = true;
         }
     }
-    const i32 n_long = 200 + diffzp + (any_real_dom_zero ? 10 : 0);
+    const i32 n_long = keel::max(2, npts + diffzp + (any_real_dom_zero ? 10 : 0));
 
     auto make_logspace = [&](f64 l, f64 u, i32 n) {
         Array<f64> v(as<usize>(n), 0.0, scratch.allocator());
@@ -1794,6 +1795,14 @@ Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts, A
         out[as<usize>(i)] = keel::pow(10.0, lw[j] + t * (lw[j2] - lw[j]));
     }
     return out;
+}
+
+Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts, Allocator* alloc) {
+    return freqs_auto_grid_tpl(b, a, npts, alloc);
+}
+
+Result<Array<f64>> freqs_auto_grid(ArrayRef<c64> b, ArrayRef<c64> a, i32 npts, Allocator* alloc) {
+    return freqs_auto_grid_tpl(b, a, npts, alloc);
 }
 
 Error tsa_pulse_times(ArrayRef<f64> x, f64 fs, ArrayRef<f64> t_pulse,
@@ -2436,6 +2445,469 @@ Error analog_impulse_response(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> t,
     Allocator* salloc = scratch.allocator();
     KEEL_TRY_ASSIGN(const stem::poly::ResidueResult res, stem::poly::residue(b, a, salloc));
     return analog_impulse_from_poles(res.r.as_ref(), res.p.as_ref(), t, true, {}, h_out, salloc);
+}
+
+void make_freq_grid(usize npts, bool whole, f64 fs, MutArrayRef<f64> w_rad,
+                    MutArrayRef<f64> w_axis) noexcept {
+    if (npts == 0u || w_rad.size() < npts) return;
+    const f64 span_rad = whole ? kTau : keel::kPi;
+    const f64 span_axis = (fs > 0.0) ? (whole ? fs : 0.5 * fs) : span_rad;
+    const f64 inv_n = 1.0 / as<f64>(npts);
+    for (usize k = 0u; k < npts; ++k) {
+        const f64 fk = as<f64>(k);
+        w_rad[k] = span_rad * fk * inv_n;
+        if (!w_axis.empty() && k < w_axis.size()) {
+            w_axis[k] = span_axis * fk * inv_n;
+        }
+    }
+}
+
+void hz_to_rad(ArrayRef<f64> f_hz, f64 fs, MutArrayRef<f64> w_rad) noexcept {
+    const usize n = keel::min(f_hz.size(), w_rad.size());
+    if (fs > 0.0) {
+        const f64 scale = kTau / fs;
+        for (usize k = 0u; k < n; ++k) w_rad[k] = f_hz[k] * scale;
+    } else {
+        for (usize k = 0u; k < n; ++k) w_rad[k] = f_hz[k];
+    }
+}
+
+Error freqz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, ArrayRef<f64> w_rad,
+                MutArrayRef<c64> h_out) noexcept {
+    const usize n = w_rad.size();
+    if (b_rows.empty() || a_rows.empty() || h_out.size() < n) return ErrorCode::InvalidArgument;
+    const usize kb = b_rows.rows(), nb = b_rows.cols();
+    const usize ka = a_rows.rows(), na = a_rows.cols();
+    const usize k_sec = keel::max(kb, ka);
+    for (usize k = 0u; k < n; ++k) {
+        const c64 ejw(keel::cos(w_rad[k]), -keel::sin(w_rad[k]));
+        c64 prod(1.0, 0.0);
+        for (usize s = 0u; s < k_sec; ++s) {
+            const usize sb = keel::min(s, kb - 1u);
+            const usize sa = keel::min(s, ka - 1u);
+            c64 num(0.0, 0.0), den(0.0, 0.0), ejwk(1.0, 0.0);
+            for (usize j = 0u; j < nb; ++j) {
+                num += c64(b_rows.at(sb, j), 0.0) * ejwk;
+                ejwk *= ejw;
+            }
+            ejwk = c64(1.0, 0.0);
+            for (usize j = 0u; j < na; ++j) {
+                den += c64(a_rows.at(sa, j), 0.0) * ejwk;
+                ejwk *= ejw;
+            }
+            prod *= (num / den);
+        }
+        h_out[k] = prod;
+    }
+    return Error::ok();
+}
+
+void phasez_from_h(ArrayRef<c64> h, MutArrayRef<f64> phi_out) noexcept {
+    const usize n = keel::min(h.size(), phi_out.size());
+    if (n == 0u) return;
+    f64 max_mag = 0.0;
+    for (usize k = 0u; k < n; ++k) max_mag = keel::max(max_mag, keel::abs(h[k]));
+    const f64 zero_thresh = 1e-14 * keel::max(1.0, max_mag);
+    for (usize k = 0u; k < n; ++k) {
+        phi_out[k] = (keel::abs(h[k]) <= zero_thresh) ? Limits<f64>::quiet_nan()
+                                                      : keel::atan2(h[k].imag(), h[k].real());
+    }
+    KEEL_ASSERT(unwrap_phase(phi_out.slice(0u, n), kTau, phi_out.slice(0u, n)).is_ok());
+}
+
+void phasedelay_from_phi(ArrayRef<f64> phi, ArrayRef<f64> freq_axis,
+                         MutArrayRef<f64> pd_out) noexcept {
+    const usize n = keel::min(keel::min(phi.size(), freq_axis.size()), pd_out.size());
+    const f64 nan_val = Limits<f64>::quiet_nan();
+    for (usize k = 0u; k < n; ++k) {
+        pd_out[k] = (freq_axis[k] == 0.0 || !keel::is_finite(phi[k])) ? nan_val
+                                                                      : (-phi[k] / freq_axis[k]);
+    }
+}
+
+namespace {
+
+void copy_mat_row(MatRef<f64> m, usize r, Array<f64>& dst) {
+    const usize cols = m.cols();
+    dst.resize(cols);
+    for (usize j = 0u; j < cols; ++j) dst[j] = m.at(r, j);
+}
+
+void zerophase_poly_factor(ArrayRef<f64> p, ArrayRef<f64> w_rad, Array<f64>& hr_p,
+                           Array<f64>& phi_p) {
+    const usize npts = w_rad.size();
+    f64 max_p = 0.0;
+    for (usize i = 0u; i < p.size(); ++i) max_p = keel::max(max_p, keel::abs(p[i]));
+    const f64 zero_eps = 1e-15 * max_p;
+
+    usize d_end = p.size();
+    while (d_end > 1u && keel::abs(p[d_end - 1u]) <= zero_eps) --d_end;
+    usize d_lead = 0u;
+    while (d_lead + 1u < d_end && keel::abs(p[d_lead]) <= zero_eps) ++d_lead;
+    const usize act_len = d_end - d_lead;
+
+    bool is_sym = true;
+    bool is_anti = true;
+    const f64 sym_tol = 1e-10 * max_p + 1e-12;
+    for (usize i = 0u; i < act_len; ++i) {
+        const f64 a = p[d_lead + i];
+        const f64 b = p[d_end - 1u - i];
+        if (keel::abs(a - b) > sym_tol) is_sym = false;
+        if (keel::abs(a + b) > sym_tol) is_anti = false;
+    }
+
+    auto eval_p = [&](f64 w) noexcept -> c64 {
+        const c64 ejw(keel::cos(w), -keel::sin(w));
+        c64 acc(0.0, 0.0), pw(1.0, 0.0);
+        for (usize i = 0u; i < d_end; ++i) {
+            acc += c64(p[i], 0.0) * pw;
+            pw *= ejw;
+        }
+        return acc;
+    };
+
+    if (is_sym || is_anti) {
+        const f64 tau = 0.5 * as<f64>(d_lead + (d_end - 1u));
+        for (usize k = 0u; k < npts; ++k) {
+            const f64 w = w_rad[k];
+            const c64 val = eval_p(w) * keel::polar(1.0, tau * w);
+            if (is_sym) {
+                hr_p[k] = val.real();
+                phi_p[k] = -tau * w;
+            } else {
+                hr_p[k] = val.imag();
+                phi_p[k] = keel::kHalfPi - tau * w;
+            }
+        }
+        return;
+    }
+
+    for (usize k = 0u; k < npts; ++k) {
+        const c64 val = eval_p(w_rad[k]);
+        hr_p[k] = keel::abs(val);
+        phi_p[k] = keel::atan2(val.imag(), val.real());
+    }
+    KEEL_ASSERT(unwrap_phase(phi_p.as_mut_ref().slice(0u, npts), kTau,
+                             phi_p.as_mut_ref().slice(0u, npts)).is_ok());
+}
+
+} // namespace
+
+Error grpdelay_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, ArrayRef<f64> w_rad,
+                   MutArrayRef<f64> gd_out, Allocator* alloc) {
+    const usize n = w_rad.size();
+    if (b_rows.empty() || a_rows.empty() || gd_out.size() < n) return ErrorCode::InvalidArgument;
+    keel::zero_n(gd_out.data(), n);
+    if (n == 0u) return Error::ok();
+
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> brow(scratch.allocator()), arow(scratch.allocator()), gsec(n, 0.0, scratch.allocator());
+    const usize kb = b_rows.rows(), ka = a_rows.rows();
+    const usize k_sec = keel::max(kb, ka);
+    for (usize s = 0u; s < k_sec; ++s) {
+        copy_mat_row(b_rows, keel::min(s, kb - 1u), brow);
+        copy_mat_row(a_rows, keel::min(s, ka - 1u), arow);
+        KEEL_TRY(grpdelay_fvec(brow.as_ref(), arow.as_ref(), w_rad, 0.0, gsec.as_mut_ref(),
+                               scratch.allocator()));
+        for (usize k = 0u; k < n; ++k) gd_out[k] += gsec[k];
+    }
+    return Error::ok();
+}
+
+Error zerophase_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, ArrayRef<f64> w_rad,
+                    MutArrayRef<f64> hr_out, MutArrayRef<f64> phi_out, Allocator* alloc) {
+    const usize n = w_rad.size();
+    if (b_rows.empty() || a_rows.empty() || hr_out.size() < n ||
+        (!phi_out.empty() && phi_out.size() < n)) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize k = 0u; k < n; ++k) {
+        hr_out[k] = 1.0;
+        if (!phi_out.empty()) phi_out[k] = 0.0;
+    }
+    if (n == 0u) return Error::ok();
+
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> brow(scratch.allocator()), arow(scratch.allocator());
+    Array<f64> hr_b(n, 0.0, scratch.allocator()), phi_b(n, 0.0, scratch.allocator());
+    Array<f64> hr_a(n, 0.0, scratch.allocator()), phi_a(n, 0.0, scratch.allocator());
+    const usize kb = b_rows.rows(), ka = a_rows.rows();
+    const usize k_sec = keel::max(kb, ka);
+    for (usize s = 0u; s < k_sec; ++s) {
+        copy_mat_row(b_rows, keel::min(s, kb - 1u), brow);
+        copy_mat_row(a_rows, keel::min(s, ka - 1u), arow);
+        zerophase_poly_factor(brow.as_ref(), w_rad, hr_b, phi_b);
+        zerophase_poly_factor(arow.as_ref(), w_rad, hr_a, phi_a);
+        for (usize k = 0u; k < n; ++k) {
+            hr_out[k] *= (hr_a[k] != 0.0) ? (hr_b[k] / hr_a[k]) : 0.0;
+            if (!phi_out.empty()) phi_out[k] += (phi_b[k] - phi_a[k]);
+        }
+    }
+    return Error::ok();
+}
+
+Result<usize> impzlength_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, f64 tol, Allocator* alloc) {
+    if (b_rows.empty() || a_rows.empty() || !keel::is_finite(tol) || !(tol > 0.0 && tol < 1.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> brow(scratch.allocator()), arow(scratch.allocator());
+    const usize kb = b_rows.rows(), ka = a_rows.rows();
+    const usize k_sec = keel::max(kb, ka);
+    f64 max_rho = 0.0;
+    usize fir_taps_sum = 0u;
+    bool all_fir = true;
+    for (usize s = 0u; s < k_sec; ++s) {
+        copy_mat_row(b_rows, keel::min(s, kb - 1u), brow);
+        copy_mat_row(a_rows, keel::min(s, ka - 1u), arow);
+        usize b_act = brow.size();
+        while (b_act > 1u && keel::abs(brow[b_act - 1u]) <= 1e-12) --b_act;
+        if (b_act > 0u) fir_taps_sum += (b_act - 1u);
+        usize a_act = arow.size();
+        while (a_act > 1u && keel::abs(arow[a_act - 1u]) <= 1e-12) --a_act;
+        if (a_act >= 2u) {
+            all_fir = false;
+            KEEL_TRY_ASSIGN(const Array<c64> r,
+                            stem::poly::roots(arow.as_ref().slice(0u, a_act), scratch.allocator()));
+            for (usize i = 0u; i < r.size(); ++i) {
+                max_rho = keel::max(max_rho, keel::abs(r[i]));
+            }
+        }
+    }
+    if (all_fir || !(max_rho > 0.0)) return fir_taps_sum + 1u;
+    if (max_rho >= 1.0) return usize{8192u};
+    const f64 n_est = keel::log(tol) / keel::log(max_rho);
+    i64 n_int = as<i64>(keel::floor(n_est));
+    if (n_int < 1) n_int = 1;
+    if (n_int > 8192) n_int = 8192;
+    return as<usize>(n_int);
+}
+
+namespace {
+
+Error step_or_impz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, usize n, f64 fs, bool is_step,
+                       MutArrayRef<f64> y_out, MutArrayRef<f64> t_out, Allocator* alloc) {
+    if (b_rows.empty() || a_rows.empty() || y_out.size() < n ||
+        (!t_out.empty() && t_out.size() < n)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (n == 0u) return Error::ok();
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> brow(scratch.allocator()), arow(scratch.allocator());
+    Array<f64> cur(n, is_step ? 1.0 : 0.0, scratch.allocator());
+    if (!is_step) cur[0] = 1.0;
+    const usize kb = b_rows.rows(), ka = a_rows.rows();
+    const usize k_sec = keel::max(kb, ka);
+    for (usize s = 0u; s < k_sec; ++s) {
+        copy_mat_row(b_rows, keel::min(s, kb - 1u), brow);
+        copy_mat_row(a_rows, keel::min(s, ka - 1u), arow);
+        if (arow.empty() || arow[0] == 0.0) return ErrorCode::InvalidArgument;
+        const f64 a0 = arow[0];
+        for (usize j = 0u; j < brow.size(); ++j) brow[j] /= a0;
+        for (usize j = 0u; j < arow.size(); ++j) arow[j] /= a0;
+        KEEL_TRY(filter_df2t(brow.as_ref(), arow.as_ref(), cur.as_ref(), y_out.slice(0u, n),
+                             scratch.allocator()));
+        keel::copy_n(y_out.data(), n, cur.data());
+    }
+    if (!t_out.empty()) {
+        const f64 dt = (fs > 0.0) ? (1.0 / fs) : 1.0;
+        for (usize i = 0u; i < n; ++i) t_out[i] = as<f64>(i) * dt;
+    }
+    return Error::ok();
+}
+
+template <typename T>
+Error spectrogram_fvec_tpl(ArrayRef<T> x, ArrayRef<f64> win, usize noverlap, ArrayRef<f64> fvec,
+                           f64 fs, MutMatRef<c64> s_out, MutArrayRef<f64> t_out) noexcept {
+    const usize nx = x.size(), l_win = win.size(), nf = fvec.size();
+    if (l_win == 0u || l_win > nx || noverlap >= l_win || !(fs > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize step = l_win - noverlap;
+    const usize n_seg = (nx - l_win) / step + 1u;
+    if (s_out.rows() != nf || s_out.cols() != n_seg || t_out.size() < n_seg) {
+        return ErrorCode::InvalidArgument;
+    }
+    c64* sd = s_out.data();
+    for (usize m = 0u; m < n_seg; ++m) {
+        const usize start = m * step;
+        t_out[m] = (as<f64>(start) + 0.5 * as<f64>(l_win)) / fs;
+        for (usize k = 0u; k < nf; ++k) {
+            const f64 w = kTau * fvec[k] / fs;
+            const c64 ejw(keel::cos(w), -keel::sin(w));
+            c64 acc(0.0, 0.0), ejwn(1.0, 0.0);
+            for (usize n = 0u; n < l_win; ++n) {
+                acc += c64(x[start + n]) * win[n] * ejwn;
+                ejwn *= ejw;
+            }
+            sd[m * nf + k] = acc;
+        }
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error impz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, usize n, f64 fs, MutArrayRef<f64> h_out,
+               MutArrayRef<f64> t_out, Allocator* alloc) {
+    return step_or_impz_ctf(b_rows, a_rows, n, fs, false, h_out, t_out, alloc);
+}
+
+Error stepz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, usize n, f64 fs, MutArrayRef<f64> s_out,
+                MutArrayRef<f64> t_out, Allocator* alloc) {
+    return step_or_impz_ctf(b_rows, a_rows, n, fs, true, s_out, t_out, alloc);
+}
+
+Error spectrogram_fvec(ArrayRef<f64> x, ArrayRef<f64> win, usize noverlap, ArrayRef<f64> fvec,
+                       f64 fs, MutMatRef<c64> s_out, MutArrayRef<f64> t_out) noexcept {
+    return spectrogram_fvec_tpl(x, win, noverlap, fvec, fs, s_out, t_out);
+}
+
+Error spectrogram_fvec(ArrayRef<c64> x, ArrayRef<f64> win, usize noverlap, ArrayRef<f64> fvec,
+                       f64 fs, MutMatRef<c64> s_out, MutArrayRef<f64> t_out) noexcept {
+    return spectrogram_fvec_tpl(x, win, noverlap, fvec, fs, s_out, t_out);
+}
+
+void spectrogram_spectrum(MatRef<c64> s, ArrayRef<f64> win, f64 fs, StftRange range,
+                          bool nfft_even, bool power_mode, f64 min_thresh_db, bool is_fvec,
+                          ArrayRef<f64> fvec, bool is_real_in, MutMatRef<f64> ps_out) noexcept {
+    const usize r = s.rows(), c = s.cols();
+    if (ps_out.rows() != r || ps_out.cols() != c) return;
+    f64 w_sum = 0.0, w_sq = 0.0;
+    for (usize i = 0u; i < win.size(); ++i) {
+        w_sum += win[i];
+        w_sq += win[i] * win[i];
+    }
+    const f64 denom = power_mode ? (w_sum * w_sum) : (fs * w_sq);
+    const bool has_thresh = keel::is_finite(min_thresh_db);
+    const f64 lin_thresh = has_thresh ? keel::pow(10.0, 0.1 * min_thresh_db) : 0.0;
+    const c64* sd = s.data();
+    f64* pd = ps_out.data();
+    for (usize k = 0u; k < r; ++k) {
+        f64 scale = 1.0;
+        if (range == StftRange::OneSided && is_real_in) {
+            if (is_fvec) {
+                if (k < fvec.size() && fvec[k] > 0.0 && fvec[k] < 0.5 * fs) scale = 2.0;
+            } else if (k > 0u && (!nfft_even || k + 1u < r)) {
+                scale = 2.0;
+            }
+        }
+        for (usize m = 0u; m < c; ++m) {
+            f64 v = (denom > 0.0) ? (scale * keel::norm(sd[m * r + k]) / denom) : 0.0;
+            if (has_thresh && v < lin_thresh) v = 0.0;
+            pd[m * r + k] = v;
+        }
+    }
+}
+
+void transpose_mat(MatRef<f64> in, MutMatRef<f64> out) noexcept {
+    const usize r = in.rows(), c = in.cols();
+    if (out.rows() != c || out.cols() != r) return;
+    const f64* src = in.data();
+    f64* dst = out.data();
+    for (usize j = 0u; j < c; ++j) {
+        for (usize i = 0u; i < r; ++i) dst[i * c + j] = src[j * r + i];
+    }
+}
+
+void transpose_mat(MatRef<c64> in, MutMatRef<c64> out) noexcept {
+    const usize r = in.rows(), c = in.cols();
+    if (out.rows() != c || out.cols() != r) return;
+    const c64* src = in.data();
+    c64* dst = out.data();
+    for (usize j = 0u; j < c; ++j) {
+        for (usize i = 0u; i < r; ++i) dst[i * c + j] = src[j * r + i];
+    }
+}
+
+void transpose_pages_3d(ArrayRef<c64> in, usize rows, usize cols, usize pages,
+                        MutArrayRef<c64> out) noexcept {
+    const usize page_sz = rows * cols;
+    if (in.size() < page_sz * pages || out.size() < page_sz * pages) return;
+    for (usize p = 0u; p < pages; ++p) {
+        const c64* sp = in.data() + p * page_sz;
+        c64* dp = out.data() + p * page_sz;
+        for (usize j = 0u; j < cols; ++j) {
+            for (usize i = 0u; i < rows; ++i) dp[i * cols + j] = sp[j * rows + i];
+        }
+    }
+}
+
+void filter_tfd_freq_limits(MatRef<f64> p, ArrayRef<f64> f, f64 fmin, f64 fmax,
+                            Array<f64>& p_sub, Array<f64>& f_sub, Allocator* alloc) {
+    const usize nf = p.rows(), nt = p.cols();
+    f_sub = Array<f64>(alloc);
+    Array<usize> idx(alloc);
+    for (usize k = 0u; k < keel::min(nf, f.size()); ++k) {
+        if (f[k] >= fmin && f[k] <= fmax) {
+            idx.push_back(k);
+            f_sub.push_back(f[k]);
+        }
+    }
+    const usize nkeep = idx.size();
+    p_sub = Array<f64>(nkeep * nt, 0.0, alloc);
+    const f64* sp = p.data();
+    for (usize j = 0u; j < nt; ++j) {
+        for (usize r = 0u; r < nkeep; ++r) p_sub[j * nkeep + r] = sp[j * nf + idx[r]];
+    }
+}
+
+void scale_inplace(MutArrayRef<f64> a, f64 factor) noexcept {
+    for (usize i = 0u; i < a.size(); ++i) a[i] *= factor;
+}
+
+template <typename T>
+Error xcorr_matrix_auto_tpl(MatRef<T> x, i32 maxlag, XcorrScale scale, bool is_xcov,
+                            MutMatRef<T> r_out, MutArrayRef<f64> lags_out, Allocator* alloc) {
+    const usize rows = x.rows(), cols = x.cols();
+    const usize out_len = xcov_length(rows, rows, maxlag);
+    if (r_out.rows() != out_len || r_out.cols() != cols * cols ||
+        (!lags_out.empty() && lags_out.size() != out_len)) {
+        return ErrorCode::InvalidArgument;
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    for (usize i = 0u; i < cols; ++i) {
+        const ArrayRef<T> xi(x.data() + i * rows, rows);
+        for (usize j = 0u; j < cols; ++j) {
+            const ArrayRef<T> xj(x.data() + j * rows, rows);
+            const MutArrayRef<T> dst(r_out.data() + (i * cols + j) * out_len, out_len);
+            const MutArrayRef<f64> lr = (i == 0u && j == 0u) ? lags_out : MutArrayRef<f64>{};
+            KEEL_TRY(is_xcov ? xcov(xi, xj, maxlag, scale, dst, lr, scratch.allocator())
+                             : xcorr(xi, xj, maxlag, scale, dst, lr, scratch.allocator()));
+        }
+    }
+    return Error::ok();
+}
+
+Error xcorr_matrix_auto(MatRef<f64> x, i32 maxlag, XcorrScale scale, bool is_xcov,
+                        MutMatRef<f64> r_out, MutArrayRef<f64> lags_out, Allocator* alloc) {
+    return xcorr_matrix_auto_tpl(x, maxlag, scale, is_xcov, r_out, lags_out, alloc);
+}
+
+Error xcorr_matrix_auto(MatRef<c64> x, i32 maxlag, XcorrScale scale, bool is_xcov,
+                        MutMatRef<c64> r_out, MutArrayRef<f64> lags_out, Allocator* alloc) {
+    return xcorr_matrix_auto_tpl(x, maxlag, scale, is_xcov, r_out, lags_out, alloc);
+}
+
+Error finddelay_cols(MatRef<f64> x, MatRef<f64> y, i64 maxlag, bool has_maxlag, MutArrayRef<f64> out,
+                     Allocator* alloc) {
+    const usize cx = x.cols(), cy = y.cols();
+    const usize n_cols = keel::max(cx, cy);
+    if ((cx != cy && cx != 1u && cy != 1u) || out.size() < n_cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (has_maxlag && maxlag == 0) {
+        keel::zero_n(out.data(), n_cols);
+        return Error::ok();
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    for (usize c = 0u; c < n_cols; ++c) {
+        const ArrayRef<f64> xc(x.data() + ((cx == 1u) ? 0u : c) * x.rows(), x.rows());
+        const ArrayRef<f64> yc(y.data() + ((cy == 1u) ? 0u : c) * y.rows(), y.rows());
+        KEEL_TRY_ASSIGN(const i64 d, finddelay(xc, yc, maxlag, scratch.allocator()));
+        out[c] = as<f64>(d);
+    }
+    return Error::ok();
 }
 
 } // namespace stem::signal

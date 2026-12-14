@@ -1313,6 +1313,21 @@ Error freqs(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> w, MutArrayRef<c64> 
     return Error::ok();
 }
 
+Error freqs(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<f64> w, MutArrayRef<c64> h_out) noexcept {
+    if (h_out.size() < w.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < w.size(); ++i) {
+        const c64 s(0.0, w[i]);
+        c64 num(0.0, 0.0);
+        c64 den(0.0, 0.0);
+        for (usize k = 0; k < b.size(); ++k) num = num * s + b[k];
+        for (usize k = 0; k < a.size(); ++k) den = den * s + a[k];
+        h_out[i] = (keel::abs(den) > 0.0) ? (num / den) : c64(0.0, 0.0);
+    }
+    return Error::ok();
+}
+
 // ============================================================================
 // Top-Level IIR Designs
 // ============================================================================

@@ -521,9 +521,17 @@ struct PeakResult {
 [[nodiscard]] Error stft(ArrayRef<c32> x, ArrayRef<f32> window, usize noverlap, usize nfft,
                          StftRange range, MutMatRef<c32> s, Allocator* alloc = nullptr);
 
-// Inverse STFT via weighted overlap-add (`x_out` length `(n_frames - 1) * (M - noverlap) + M`).
+// Inverse STFT via weighted/standard overlap-add (`x_out` length `(n_frames - 1) * (M - noverlap) + M`).
+enum class IstftMethod : u8 {
+    Wola = 0,
+    Ola = 1,
+};
+
 [[nodiscard]] Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft,
                           StftRange range, MutArrayRef<f64> x_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft,
+                          StftRange range, IstftMethod method, bool conj_sym,
+                          MutArrayRef<c64> x_out, bool* is_real_out, Allocator* alloc = nullptr);
 [[nodiscard]] Error istft(MatRef<c32> s, ArrayRef<f32> window, usize noverlap, usize nfft,
                           StftRange range, MutArrayRef<f32> x_out, Allocator* alloc = nullptr);
 
@@ -642,6 +650,8 @@ struct KaiserOrdResult {
 
 // Analog frequency response H(j*w) = b(j*w) / a(j*w).
 [[nodiscard]] Error freqs(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> w,
+                          MutArrayRef<c64> h_out) noexcept;
+[[nodiscard]] Error freqs(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<f64> w,
                           MutArrayRef<c64> h_out) noexcept;
 
 // Top-level IIR filter designs (`wn` has length 1 for LP/HP, length 2 for BP/BS).
@@ -830,8 +840,10 @@ enum class FirFtype : u8 {
                              MutArrayRef<f64> gd_out, MutArrayRef<f64> freq_out = {},
                              Allocator* alloc = nullptr);
 
-// Impulse response decay length (5e-5 threshold, capped at 8192 for unstable/marginally stable IIR).
+// Impulse response decay length (default 5e-5 threshold, capped at 8192).
 [[nodiscard]] Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a,
+                                       Allocator* alloc = nullptr);
+[[nodiscard]] Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a, f64 tol,
                                        Allocator* alloc = nullptr);
 
 // Impulse and unit-step responses (`n` samples; writes `h_out` / `s_out` and optional `t_out`).
@@ -1959,6 +1971,55 @@ void hann_periodic(MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Result<f64> filternorm_eval(ArrayRef<c64> h_freqz, f64 pnorm) noexcept;
 [[nodiscard]] Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts,
                                                  Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> freqs_auto_grid(ArrayRef<c64> b, ArrayRef<c64> a, i32 npts,
+                                                 Allocator* alloc = nullptr);
+
+void make_freq_grid(usize npts, bool whole, f64 fs, MutArrayRef<f64> w_rad,
+                    MutArrayRef<f64> w_axis) noexcept;
+void hz_to_rad(ArrayRef<f64> f_hz, f64 fs, MutArrayRef<f64> w_rad) noexcept;
+[[nodiscard]] Error freqz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, ArrayRef<f64> w_rad,
+                              MutArrayRef<c64> h_out) noexcept;
+void phasez_from_h(ArrayRef<c64> h, MutArrayRef<f64> phi_out) noexcept;
+void phasedelay_from_phi(ArrayRef<f64> phi, ArrayRef<f64> freq_axis,
+                         MutArrayRef<f64> pd_out) noexcept;
+[[nodiscard]] Error grpdelay_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, ArrayRef<f64> w_rad,
+                                 MutArrayRef<f64> gd_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error zerophase_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, ArrayRef<f64> w_rad,
+                                  MutArrayRef<f64> hr_out, MutArrayRef<f64> phi_out,
+                                  Allocator* alloc = nullptr);
+[[nodiscard]] Result<usize> impzlength_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, f64 tol = 5e-5,
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Error impz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, usize n, f64 fs,
+                             MutArrayRef<f64> h_out, MutArrayRef<f64> t_out,
+                             Allocator* alloc = nullptr);
+[[nodiscard]] Error stepz_ctf(MatRef<f64> b_rows, MatRef<f64> a_rows, usize n, f64 fs,
+                              MutArrayRef<f64> s_out, MutArrayRef<f64> t_out,
+                              Allocator* alloc = nullptr);
+
+[[nodiscard]] Error spectrogram_fvec(ArrayRef<f64> x, ArrayRef<f64> win, usize noverlap,
+                                     ArrayRef<f64> fvec, f64 fs, MutMatRef<c64> s_out,
+                                     MutArrayRef<f64> t_out) noexcept;
+[[nodiscard]] Error spectrogram_fvec(ArrayRef<c64> x, ArrayRef<f64> win, usize noverlap,
+                                     ArrayRef<f64> fvec, f64 fs, MutMatRef<c64> s_out,
+                                     MutArrayRef<f64> t_out) noexcept;
+void spectrogram_spectrum(MatRef<c64> s, ArrayRef<f64> win, f64 fs, StftRange range,
+                          bool nfft_even, bool power_mode, f64 min_thresh_db, bool is_fvec,
+                          ArrayRef<f64> fvec, bool is_real_in, MutMatRef<f64> ps_out) noexcept;
+void transpose_mat(MatRef<f64> in, MutMatRef<f64> out) noexcept;
+void transpose_mat(MatRef<c64> in, MutMatRef<c64> out) noexcept;
+void transpose_pages_3d(ArrayRef<c64> in, usize rows, usize cols, usize pages,
+                        MutArrayRef<c64> out) noexcept;
+void filter_tfd_freq_limits(MatRef<f64> p, ArrayRef<f64> f, f64 fmin, f64 fmax,
+                            Array<f64>& p_sub, Array<f64>& f_sub, Allocator* alloc);
+void scale_inplace(MutArrayRef<f64> a, f64 factor) noexcept;
+[[nodiscard]] Error xcorr_matrix_auto(MatRef<f64> x, i32 maxlag, XcorrScale scale, bool is_xcov,
+                                      MutMatRef<f64> r_out, MutArrayRef<f64> lags_out,
+                                      Allocator* alloc = nullptr);
+[[nodiscard]] Error xcorr_matrix_auto(MatRef<c64> x, i32 maxlag, XcorrScale scale, bool is_xcov,
+                                      MutMatRef<c64> r_out, MutArrayRef<f64> lags_out,
+                                      Allocator* alloc = nullptr);
+[[nodiscard]] Error finddelay_cols(MatRef<f64> x, MatRef<f64> y, i64 maxlag, bool has_maxlag,
+                                   MutArrayRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error tsa_pulse_times(ArrayRef<f64> x, f64 fs, ArrayRef<f64> t_pulse,
                                     Array<f64>& avg_out, Array<f64>& time_out,
                                     Allocator* alloc = nullptr);

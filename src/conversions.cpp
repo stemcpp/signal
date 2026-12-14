@@ -295,57 +295,232 @@ Result<SosResult> zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gai
         return ErrorCode::InvalidArgument;
     }
 
-    const usize num_sec = (poles.size() + 1) / 2;
-    Array<f64> b1s(num_sec, 0.0, scratch.allocator());
-    Array<f64> b2s(num_sec, 0.0, scratch.allocator());
-    Array<f64> a1s(num_sec, 0.0, scratch.allocator());
-    Array<f64> a2s(num_sec, 0.0, scratch.allocator());
-    Array<u8> no_zeros(num_sec, u8{0}, scratch.allocator());
-
-    for (usize s = 0; s < num_sec; ++s) {
-        RootPair pole_pair;
-        if (!pop_pole_pair(poles, pole_pair)) {
-            return ErrorCode::InvalidArgument;
-        }
-        const QuadCoeffs pol_q = pair_to_quad(pole_pair);
-        a1s[s] = pol_q.b1;
-        a2s[s] = pol_q.b2;
-
-        if (!zeros.empty()) {
-            RootPair zero_pair;
-            if (!pop_closest_zero_pair(zeros, pair_centroid(pole_pair), zero_pair)) {
-                return ErrorCode::InvalidArgument;
+    auto split_roots = [&](ArrayRef<c64> src, Array<f64>& reals, Array<c64>& cplx) {
+        for (usize i = 0u; i < src.size(); ++i) {
+            if (is_real_root(src[i])) {
+                reals.push_back(src[i].real());
+            } else if (src[i].imag() > 0.0) {
+                cplx.push_back(src[i]);
             }
-            const QuadCoeffs zer_q = pair_to_quad(zero_pair);
-            b1s[s] = zer_q.b1;
-            b2s[s] = zer_q.b2;
-            no_zeros[s] = 0;
-        } else {
-            b1s[s] = 0.0;
-            b2s[s] = 0.0;
-            no_zeros[s] = 1;
         }
+    };
+
+    Array<f64> p_real(scratch.allocator());
+    Array<c64> p_cplx(scratch.allocator());
+    Array<f64> z_real(scratch.allocator());
+    Array<c64> z_cplx(scratch.allocator());
+    split_roots(poles.as_ref(), p_real, p_cplx);
+    split_roots(zeros.as_ref(), z_real, z_cplx);
+
+    struct SecItem {
+        f64 b1 = 0.0;
+        f64 b2 = 0.0;
+        f64 a1 = 0.0;
+        f64 a2 = 0.0;
+        f64 mag = 0.0;
+        f64 abs_re = 0.0;
+        bool no_zeros = false;
+    };
+    Array<SecItem> secs(scratch.allocator());
+
+    if ((p_real.size() % 2u) == 1u) {
+        usize p_idx = 0u;
+        for (usize i = 1u; i < p_real.size(); ++i) {
+            if (keel::abs(p_real[i]) < keel::abs(p_real[p_idx])) p_idx = i;
+        }
+        const f64 pr = p_real[p_idx];
+        p_real.erase(p_idx);
+        SecItem sec{0.0, 0.0, -pr, 0.0, keel::abs(pr), keel::abs(pr), true};
+        const usize rem_p_sec = p_cplx.size() + p_real.size() / 2u;
+        const usize z_pair_cnt = z_cplx.size() + z_real.size() / 2u;
+        if ((z_real.size() % 2u) == 1u) {
+            usize z_idx = 0u;
+            for (usize i = 1u; i < z_real.size(); ++i) {
+                if (keel::abs(z_real[i] - pr) < keel::abs(z_real[z_idx] - pr)) z_idx = i;
+            }
+            sec.b1 = -z_real[z_idx];
+            sec.no_zeros = false;
+            z_real.erase(z_idx);
+        } else if (z_pair_cnt > rem_p_sec) {
+            if (z_real.size() >= 2u) {
+                keel::sort(z_real);
+                usize best_i = 0u;
+                f64 best_d = keel::abs(z_real[0] - pr) + keel::abs(z_real[1] - pr);
+                for (usize i = 1u; i + 1u < z_real.size(); ++i) {
+                    const f64 d = keel::abs(z_real[i] - pr) + keel::abs(z_real[i + 1u] - pr);
+                    if (d < best_d) { best_d = d; best_i = i; }
+                }
+                const f64 z1 = z_real[best_i], z2 = z_real[best_i + 1u];
+                sec.b1 = -(z1 + z2);
+                sec.b2 = z1 * z2;
+                sec.no_zeros = false;
+                z_real.erase(best_i + 1u);
+                z_real.erase(best_i);
+            } else if (!z_cplx.empty()) {
+                usize zi = 0u;
+                for (usize i = 1u; i < z_cplx.size(); ++i) {
+                    if (keel::abs(z_cplx[i] - c64(pr, 0.0)) < keel::abs(z_cplx[zi] - c64(pr, 0.0))) zi = i;
+                }
+                const c64 z = z_cplx[zi];
+                sec.b1 = -2.0 * z.real();
+                sec.b2 = z.real() * z.real() + z.imag() * z.imag();
+                sec.no_zeros = false;
+                z_cplx.erase(zi);
+            }
+        }
+        secs.push_back(sec);
     }
-    if (!zeros.empty()) {
+
+    keel::sort(p_real);
+    keel::sort(z_real);
+    struct RealPair {
+        f64 a = 0.0;
+        f64 b = 0.0;
+        f64 mag = 0.0;
+        f64 abs_re = 0.0;
+    };
+    Array<RealPair> z_rpairs(scratch.allocator());
+    for (usize i = 0u; i + 1u < z_real.size(); i += 2u) {
+        const f64 z1 = z_real[i];
+        const f64 z2 = z_real[i + 1u];
+        const f64 m1 = keel::abs(z1), m2 = keel::abs(z2);
+        z_rpairs.push_back({z1, z2, keel::max(m1, m2), keel::max(m1, m2)});
+    }
+    bool has_single_z = ((z_real.size() % 2u) == 1u);
+    f64 single_z = has_single_z ? z_real[z_real.size() - 1u] : 0.0;
+
+    struct PoleEntry {
+        bool is_cplx = false;
+        c64 c{0.0, 0.0};
+        RealPair rp{};
+        f64 mag = 0.0;
+        f64 abs_re = 0.0;
+    };
+    Array<PoleEntry> pole_entries(scratch.allocator());
+    for (usize i = 0u; i < p_cplx.size(); ++i) {
+        pole_entries.push_back({true, p_cplx[i], {}, keel::abs(p_cplx[i]), keel::abs(p_cplx[i].real())});
+    }
+    for (usize i = 0u; i + 1u < p_real.size(); i += 2u) {
+        const f64 p1 = p_real[i], p2 = p_real[i + 1u];
+        const f64 m = keel::max(keel::abs(p1), keel::abs(p2));
+        pole_entries.push_back({false, {}, {p1, p2, m, m}, m, m});
+    }
+    keel::sort(pole_entries, [](const PoleEntry& lhs, const PoleEntry& rhs) {
+        if (lhs.mag != rhs.mag) return lhs.mag > rhs.mag;
+        return lhs.abs_re > rhs.abs_re;
+    });
+
+    auto dist_zpair_to_c = [](const RealPair& zp, c64 target) noexcept -> f64 {
+        return keel::min(keel::abs(c64(zp.a, 0.0) - target), keel::abs(c64(zp.b, 0.0) - target));
+    };
+
+    for (usize s = 0u; s < pole_entries.size(); ++s) {
+        const PoleEntry& pe = pole_entries[s];
+        SecItem sec{};
+        sec.mag = pe.mag;
+        sec.abs_re = pe.abs_re;
+        if (pe.is_cplx) {
+            sec.a1 = -2.0 * pe.c.real();
+            sec.a2 = pe.c.real() * pe.c.real() + pe.c.imag() * pe.c.imag();
+            if (!z_cplx.empty()) {
+                usize zi = 0u;
+                f64 best = keel::abs(z_cplx[0] - pe.c);
+                for (usize i = 1u; i < z_cplx.size(); ++i) {
+                    const f64 d = keel::abs(z_cplx[i] - pe.c);
+                    if (d < best) { best = d; zi = i; }
+                }
+                const c64 z = z_cplx[zi];
+                z_cplx.erase(zi);
+                sec.b1 = -2.0 * z.real();
+                sec.b2 = z.real() * z.real() + z.imag() * z.imag();
+            } else if (!z_rpairs.empty()) {
+                usize zi = 0u;
+                f64 best = dist_zpair_to_c(z_rpairs[0], pe.c);
+                for (usize i = 1u; i < z_rpairs.size(); ++i) {
+                    const f64 d = dist_zpair_to_c(z_rpairs[i], pe.c);
+                    if (d < best) { best = d; zi = i; }
+                }
+                const RealPair zp = z_rpairs[zi];
+                z_rpairs.erase(zi);
+                sec.b1 = -(zp.a + zp.b);
+                sec.b2 = zp.a * zp.b;
+            } else if (has_single_z) {
+                sec.b1 = -single_z;
+                sec.b2 = 0.0;
+                has_single_z = false;
+            } else {
+                sec.no_zeros = true;
+            }
+        } else {
+            sec.a1 = -(pe.rp.a + pe.rp.b);
+            sec.a2 = pe.rp.a * pe.rp.b;
+            auto dist_rp = [&](const RealPair& zp) noexcept -> f64 {
+                return keel::min(keel::min(keel::abs(zp.a - pe.rp.a), keel::abs(zp.a - pe.rp.b)),
+                                 keel::min(keel::abs(zp.b - pe.rp.a), keel::abs(zp.b - pe.rp.b)));
+            };
+            if (!z_rpairs.empty()) {
+                usize zi = 0u;
+                f64 best = dist_rp(z_rpairs[0]);
+                for (usize i = 1u; i < z_rpairs.size(); ++i) {
+                    const f64 d = dist_rp(z_rpairs[i]);
+                    if (d < best) { best = d; zi = i; }
+                }
+                const RealPair zp = z_rpairs[zi];
+                z_rpairs.erase(zi);
+                sec.b1 = -(zp.a + zp.b);
+                sec.b2 = zp.a * zp.b;
+            } else if (!z_cplx.empty()) {
+                usize zi = 0u;
+                auto dc = [&](c64 z) noexcept -> f64 {
+                    return keel::min(keel::abs(z - c64(pe.rp.a, 0.0)), keel::abs(z - c64(pe.rp.b, 0.0)));
+                };
+                f64 best = dc(z_cplx[0]);
+                for (usize i = 1u; i < z_cplx.size(); ++i) {
+                    const f64 d = dc(z_cplx[i]);
+                    if (d < best) { best = d; zi = i; }
+                }
+                const c64 z = z_cplx[zi];
+                z_cplx.erase(zi);
+                sec.b1 = -2.0 * z.real();
+                sec.b2 = z.real() * z.real() + z.imag() * z.imag();
+            } else if (has_single_z) {
+                sec.b1 = -single_z;
+                sec.b2 = 0.0;
+                has_single_z = false;
+            } else {
+                sec.no_zeros = true;
+            }
+        }
+        secs.push_back(sec);
+    }
+
+    if (!z_cplx.empty() || !z_rpairs.empty() || has_single_z) {
         return ErrorCode::InvalidArgument;
     }
 
+    keel::sort(secs, [](const SecItem& lhs, const SecItem& rhs) {
+        if (lhs.mag != rhs.mag) return lhs.mag < rhs.mag;
+        return lhs.abs_re < rhs.abs_re;
+    });
+
+    const usize num_sec = secs.size();
     SosResult out{Array<f64>(num_sec * 6, 0.0, alloc), num_sec, gain};
     f64* p = out.sos.data();
     for (usize r = 0; r < num_sec; ++r) {
         const usize src = (order == SosOrder::Down) ? (num_sec - 1u - r) : r;
-        if (no_zeros[src] != 0 && surplus_at_origin) {
+        const SecItem& sc = secs[src];
+        if (sc.no_zeros && surplus_at_origin) {
             p[0 * num_sec + r] = 0.0;
             p[1 * num_sec + r] = 0.0;
             p[2 * num_sec + r] = 1.0;
         } else {
             p[0 * num_sec + r] = 1.0;
-            p[1 * num_sec + r] = b1s[src];
-            p[2 * num_sec + r] = b2s[src];
+            p[1 * num_sec + r] = sc.b1;
+            p[2 * num_sec + r] = sc.b2;
         }
         p[3 * num_sec + r] = 1.0;
-        p[4 * num_sec + r] = a1s[src];
-        p[5 * num_sec + r] = a2s[src];
+        p[4 * num_sec + r] = sc.a1;
+        p[5 * num_sec + r] = sc.a2;
     }
 
     if (scale != SosScale::None && num_sec > 0u) {

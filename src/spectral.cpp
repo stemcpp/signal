@@ -149,9 +149,10 @@ Error stft_impl(ArrayRef<SampleT> x, ArrayRef<RealT> window, usize noverlap, usi
     return Error::ok();
 }
 
-template <typename RealT>
+template <typename RealT, typename OutT>
 Error istft_impl(MatRef<keel::Complex<RealT>> s, ArrayRef<RealT> window, usize noverlap, usize nfft,
-                 StftRange range, MutArrayRef<RealT> x_out, Allocator* alloc) {
+                 StftRange range, IstftMethod method, bool conj_sym, MutArrayRef<OutT> x_out,
+                 bool* is_real_out, Allocator* alloc) {
     using C = keel::Complex<RealT>;
     const usize m = window.size();
     if (m == 0 || noverlap >= m || nfft < m || s.empty()) {
@@ -174,11 +175,10 @@ Error istft_impl(MatRef<keel::Complex<RealT>> s, ArrayRef<RealT> window, usize n
     }
 
     const usize inv_c_shift = nfft - (((nfft % 2) == 0) ? (nfft / 2 + 1) : ((nfft + 1) / 2));
+    const bool use_ola = (method == IstftMethod::Ola);
 
-    for (usize i = 0; i < n_out; ++i) {
-        x_out[i] = as<RealT>(0);
-    }
     ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> x_acc(n_out, c64(0.0, 0.0), scratch.allocator());
     Array<f64> wnorm(n_out, 0.0, scratch.allocator());
     Array<C> fcol(nfft, C(as<RealT>(0), as<RealT>(0)), scratch.allocator());
     const C* s_ptr = s.data();
@@ -206,14 +206,34 @@ Error istft_impl(MatRef<keel::Complex<RealT>> s, ArrayRef<RealT> window, usize n
         const usize start = k * hop;
         for (usize i = 0; i < m; ++i) {
             const f64 wi = as<f64>(window[i]);
-            x_out[start + i] = as<RealT>(as<f64>(x_out[start + i]) + wi * as<f64>(fcol[i].real()));
-            wnorm[start + i] += wi * wi;
+            const c64 fv(as<f64>(fcol[i].real()), as<f64>(fcol[i].imag()));
+            if (use_ola) {
+                x_acc[start + i] += fv;
+                wnorm[start + i] += wi;
+            } else {
+                x_acc[start + i] += fv * wi;
+                wnorm[start + i] += wi * wi;
+            }
         }
     }
 
+    f64 max_abs = 0.0;
+    f64 max_im = 0.0;
     for (usize i = 0; i < n_out; ++i) {
         if (wnorm[i] > 0.0) {
-            x_out[i] = as<RealT>(as<f64>(x_out[i]) / wnorm[i]);
+            x_acc[i] /= wnorm[i];
+        }
+        max_abs = keel::max(max_abs, keel::abs(x_acc[i]));
+        max_im = keel::max(max_im, keel::abs(x_acc[i].imag()));
+    }
+    const bool force_real = conj_sym || is_one_sided;
+    const bool is_real = force_real || (max_im <= 1e-12 * keel::max(1.0, max_abs));
+    if (is_real_out) *is_real_out = is_real;
+    for (usize i = 0; i < n_out; ++i) {
+        if constexpr (keel::IsSame<OutT, c64>) {
+            x_out[i] = is_real ? c64(x_acc[i].real(), 0.0) : x_acc[i];
+        } else {
+            x_out[i] = as<OutT>(x_acc[i].real());
         }
     }
     return Error::ok();
@@ -637,12 +657,21 @@ Error stft(ArrayRef<c32> x, ArrayRef<f32> window, usize noverlap, usize nfft, St
 
 Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
             MutArrayRef<f64> x_out, Allocator* alloc) {
-    return istft_impl<f64>(s, window, noverlap, nfft, range, x_out, alloc);
+    return istft_impl<f64, f64>(s, window, noverlap, nfft, range, IstftMethod::Wola, true,
+                                x_out, nullptr, alloc);
+}
+
+Error istft(MatRef<c64> s, ArrayRef<f64> window, usize noverlap, usize nfft, StftRange range,
+            IstftMethod method, bool conj_sym, MutArrayRef<c64> x_out, bool* is_real_out,
+            Allocator* alloc) {
+    return istft_impl<f64, c64>(s, window, noverlap, nfft, range, method, conj_sym, x_out,
+                                is_real_out, alloc);
 }
 
 Error istft(MatRef<c32> s, ArrayRef<f32> window, usize noverlap, usize nfft, StftRange range,
             MutArrayRef<f32> x_out, Allocator* alloc) {
-    return istft_impl<f32>(s, window, noverlap, nfft, range, x_out, alloc);
+    return istft_impl<f32, f32>(s, window, noverlap, nfft, range, IstftMethod::Wola, true,
+                                x_out, nullptr, alloc);
 }
 
 Result<ColaResult> iscola(ArrayRef<f64> window, usize noverlap, bool wola, Allocator* alloc) {
@@ -680,8 +709,8 @@ Result<ColaResult> iscola(ArrayRef<f64> window, usize noverlap, bool wola, Alloc
     }
 
     const f64 eps = Limits<f64>::kEpsilon;
-    const f64 tol = (keel::abs(median) > 0.0) ? (keel::abs(median) * eps) : eps;
-    return ColaResult{max_dev <= tol, median, max_dev};
+    const f64 tol = 100.0 * as<f64>(n_ovw) * eps * keel::max(1.0, keel::abs(median));
+    return ColaResult{keel::abs(median) > 0.0 && max_dev <= tol, median, max_dev};
 }
 
 } // namespace stem::signal

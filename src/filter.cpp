@@ -1045,16 +1045,21 @@ Error phasez(ArrayRef<f64> b, ArrayRef<f64> a, usize npts, f64 fs, MutArrayRef<f
     if (npts == 0) return Error::ok();
     const f64 hz_span = 0.5 * fs;
     const f64 inv_n = 1.0 / as<f64>(npts);
-    constexpr f64 kZeroEps = 1e-300;
+    f64 max_mag = 0.0;
     for (usize k = 0; k < npts; ++k) {
         const f64 fk = as<f64>(k);
         const f64 w = kPi * fk * inv_n;
         if (!freq_out.empty()) {
             freq_out[k] = (fs > 0.0) ? (hz_span * fk * inv_n) : w;
         }
+        max_mag = keel::max(max_mag, keel::abs(eval_freqz_real_at(b, a, w)));
+    }
+    const f64 zero_thresh = 1e-14 * keel::max(1.0, max_mag);
+    for (usize k = 0; k < npts; ++k) {
+        const f64 w = kPi * as<f64>(k) * inv_n;
         const c64 h = eval_freqz_real_at(b, a, w);
-        const f64 mag2 = h.real() * h.real() + h.imag() * h.imag();
-        phi_out[k] = (mag2 < kZeroEps) ? Limits<f64>::quiet_nan() : keel::atan2(h.imag(), h.real());
+        phi_out[k] = (keel::abs(h) <= zero_thresh) ? Limits<f64>::quiet_nan()
+                                                   : keel::atan2(h.imag(), h.real());
     }
     unwrap_phase_pi(phi_out.slice(0, npts));
     return Error::ok();
@@ -1069,16 +1074,21 @@ Error phasez(ArrayRef<c64> b, ArrayRef<c64> a, usize npts, f64 fs, MutArrayRef<f
     if (npts == 0) return Error::ok();
     const f64 hz_span = 0.5 * fs;
     const f64 inv_n = 1.0 / as<f64>(npts);
-    constexpr f64 kZeroEps = 1e-300;
+    f64 max_mag = 0.0;
     for (usize k = 0; k < npts; ++k) {
         const f64 fk = as<f64>(k);
         const f64 w = kPi * fk * inv_n;
         if (!freq_out.empty()) {
             freq_out[k] = (fs > 0.0) ? (hz_span * fk * inv_n) : w;
         }
+        max_mag = keel::max(max_mag, keel::abs(eval_freqz_c64_at(b, a, w)));
+    }
+    const f64 zero_thresh = 1e-14 * keel::max(1.0, max_mag);
+    for (usize k = 0; k < npts; ++k) {
+        const f64 w = kPi * as<f64>(k) * inv_n;
         const c64 h = eval_freqz_c64_at(b, a, w);
-        const f64 mag2 = h.real() * h.real() + h.imag() * h.imag();
-        phi_out[k] = (mag2 < kZeroEps) ? Limits<f64>::quiet_nan() : keel::atan2(h.imag(), h.real());
+        phi_out[k] = (keel::abs(h) <= zero_thresh) ? Limits<f64>::quiet_nan()
+                                                   : keel::atan2(h.imag(), h.real());
     }
     unwrap_phase_pi(phi_out.slice(0, npts));
     return Error::ok();
@@ -1133,7 +1143,11 @@ Error grpdelay(ArrayRef<f64> b, ArrayRef<f64> a, usize npts, f64 fs, MutArrayRef
 }
 
 Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
-    if (a.empty()) {
+    return impzlength(b, a, 5e-5, alloc);
+}
+
+Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a, f64 tol, Allocator* alloc) {
+    if (a.empty() || !keel::is_finite(tol) || !(tol > 0.0 && tol < 1.0)) {
         return ErrorCode::InvalidArgument;
     }
     if (is_trivial_denom(a)) {
@@ -1153,8 +1167,7 @@ Result<usize> impzlength(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     if (rho >= 1.0) {
         return usize{8192};
     }
-    constexpr f64 kDecayThresh = 5e-5;
-    const f64 n_est = keel::log(kDecayThresh) / keel::log(rho);
+    const f64 n_est = keel::log(tol) / keel::log(rho);
     i64 n_int = as<i64>(keel::floor(n_est));
     if (n_int < 1) n_int = 1;
     if (n_int > 8192) n_int = 8192;

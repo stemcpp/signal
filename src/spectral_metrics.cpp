@@ -73,6 +73,38 @@ f64 integrate_rect_full(ArrayRef<f64> p, ArrayRef<f64> f) noexcept {
     return total;
 }
 
+f64 integrate_rect_band(ArrayRef<f64> p, ArrayRef<f64> f, f64 f_lo, f64 f_hi) noexcept {
+    const usize n = p.size();
+    if (n < 2) return 0.0;
+    if (f_lo > f_hi) keel::swap(f_lo, f_hi);
+    usize idx1 = 0u;
+    for (usize i = 0u; i < n; ++i) {
+        if (f[i] <= f_lo) idx1 = i;
+        else break;
+    }
+    usize idx2 = n - 1u;
+    for (usize i = 0u; i < n; ++i) {
+        if (f[i] >= f_hi) {
+            idx2 = i;
+            break;
+        }
+    }
+    if (idx2 < idx1) idx2 = idx1;
+    f64 total = 0.0;
+    for (usize i = idx1; i <= idx2; ++i) {
+        f64 w = 0.0;
+        if (i == 0u) {
+            w = f[1] - f[0];
+        } else if (i + 1u == n) {
+            w = f[n - 1u] - f[n - 2u];
+        } else {
+            w = 0.5 * (f[i + 1u] - f[i - 1u]);
+        }
+        total += p[i] * w;
+    }
+    return total;
+}
+
 struct PsdMoments {
     f64 sum_p = 0.0;
     f64 mean = 0.0;
@@ -464,7 +496,7 @@ Result<f64> bandpower_psd(ArrayRef<f64> pxx, ArrayRef<f64> f, f64 f_lo, f64 f_hi
     if (f_lo <= f[0] && f_hi >= f[n - 1]) {
         return integrate_rect_full(pxx, f);
     }
-    return integrate_trapz_band(pxx, f, f_lo, f_hi);
+    return integrate_rect_band(pxx, f, f_lo, f_hi);
 }
 
 Result<f64> bandpower_time(ArrayRef<f64> x, f64 fs, f64 f_lo, f64 f_hi, Allocator* alloc) {
