@@ -1,4 +1,5 @@
 #include "stem/signal.h"
+#include "stem/interp.h"
 
 #include "keel/algo.h"
 #include "keel/arena.h"
@@ -1281,6 +1282,464 @@ Result<TsaResult> tsa(ArrayRef<f64> x, f64 fs, ArrayRef<f64> rpm, f64 fs_rpm, i3
     for (usize b = 0; b < bins; ++b) {
         out.avg[b] = (cnt_bin[b] > 0) ? (sum_bin[b] / as<f64>(cnt_bin[b])) : 0.0;
         out.theta[b] = kTau * as<f64>(b) / as<f64>(n_per_rev);
+    }
+    return out;
+}
+
+namespace {
+
+Array<f64> compute_auto_bin_edges(ArrayRef<f64> v, Allocator* alloc) {
+    const usize n = v.size();
+    if (n == 0u) {
+        Array<f64> e(2u, 0.0, alloc);
+        e[0] = 0.0;
+        e[1] = 1.0;
+        return e;
+    }
+    f64 vmin = v[0], vmax = v[0];
+    bool all_int = true;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 x = v[i];
+        vmin = keel::min(vmin, x);
+        vmax = keel::max(vmax, x);
+        const f64 rx = keel::floor(x + (x >= 0.0 ? 0.5 : -0.5));
+        if (x != rx || keel::abs(x) > 4.5e15) all_int = false;
+    }
+    if (all_int && (vmax - vmin) <= 50.0) {
+        const f64 lo = keel::floor(vmin) - 0.5;
+        const f64 hi = keel::ceil(vmax) + 0.5;
+        const usize nb = keel::max<usize>(1u, as<usize>(hi - lo + 0.5));
+        Array<f64> edges(nb + 1u, 0.0, alloc);
+        for (usize i = 0u; i <= nb; ++i) edges[i] = lo + as<f64>(i);
+        return edges;
+    }
+    f64 mean = 0.0;
+    for (usize i = 0u; i < n; ++i) mean += v[i];
+    mean /= as<f64>(n);
+    f64 var_acc = 0.0;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 d = v[i] - mean;
+        var_acc += d * d;
+    }
+    const f64 sd = (n > 1u) ? keel::sqrt(var_acc / as<f64>(n - 1u)) : 0.0;
+    f64 bw_raw = (sd > 0.0) ? (3.5 * sd / keel::pow(as<f64>(n), 1.0 / 3.0))
+                            : ((vmax > vmin) ? (vmax - vmin) : 1.0);
+    if (!(bw_raw > 0.0) || !keel::is_finite(bw_raw)) bw_raw = 1.0;
+    const f64 p10 = keel::pow(10.0, keel::floor(keel::log10(bw_raw)));
+    const f64 rel = bw_raw / p10;
+    const f64 mult = (rel < 1.5) ? 1.0 : (rel < 2.5 ? 2.0 : (rel < 4.0 ? 3.0 : (rel < 7.5 ? 5.0 : 10.0)));
+    const f64 bw = mult * p10;
+    const f64 left = keel::min(bw * keel::floor(vmin / bw), vmin);
+    usize nb = keel::max<usize>(1u, as<usize>(keel::ceil((vmax - left) / bw)));
+    if (nb > 65536u) nb = 65536u;
+    Array<f64> edges(nb + 1u, 0.0, alloc);
+    for (usize i = 0u; i < nb; ++i) edges[i] = left + as<f64>(i) * bw;
+    edges[nb] = keel::max(left + as<f64>(nb) * bw, vmax);
+    return edges;
+}
+
+i64 find_hist_bin(f64 val, ArrayRef<f64> edges) noexcept {
+    const usize nb = (edges.size() >= 2u) ? (edges.size() - 1u) : 0u;
+    if (nb == 0u || val < edges[0] || val > edges[nb]) return -1;
+    if (val == edges[nb]) return as<i64>(nb - 1u);
+    usize lo = 0u, hi = nb;
+    while (lo + 1u < hi) {
+        const usize mid = lo + (hi - lo) / 2u;
+        if (edges[mid] <= val) lo = mid;
+        else hi = mid;
+    }
+    return as<i64>(lo);
+}
+
+void solve_pivoted_qr_basic(usize m, usize k_cols, Array<f64>& a_cm, Array<f64>& rhs,
+                            MutArrayRef<f64> x_out, Allocator* alloc) {
+    keel::zero_n(x_out.data(), k_cols);
+    if (m == 0u || k_cols == 0u) return;
+    Array<usize> perm(k_cols, usize{0}, alloc);
+    Array<f64> col_n2(k_cols, 0.0, alloc);
+    for (usize j = 0u; j < k_cols; ++j) {
+        perm[j] = j;
+        f64 s = 0.0;
+        for (usize i = 0u; i < m; ++i) {
+            const f64 v = a_cm[j * m + i];
+            s += v * v;
+        }
+        col_n2[j] = s;
+    }
+
+    const usize k_lim = keel::min(m, k_cols);
+    for (usize k = 0u; k < k_lim; ++k) {
+        usize piv = k;
+        f64 best = col_n2[k];
+        for (usize j = k + 1u; j < k_cols; ++j) {
+            if (col_n2[j] > best) {
+                best = col_n2[j];
+                piv = j;
+            }
+        }
+        if (piv != k) {
+            for (usize i = 0u; i < m; ++i) {
+                keel::swap(a_cm[k * m + i], a_cm[piv * m + i]);
+            }
+            keel::swap(perm[k], perm[piv]);
+            keel::swap(col_n2[k], col_n2[piv]);
+        }
+
+        f64 norm2 = 0.0;
+        for (usize i = k; i < m; ++i) {
+            const f64 v = a_cm[k * m + i];
+            norm2 += v * v;
+        }
+        const f64 norm = keel::sqrt(norm2);
+        if (norm > 0.0) {
+            const f64 akk = a_cm[k * m + k];
+            const f64 alpha = (akk >= 0.0) ? -norm : norm;
+            const f64 v0 = akk - alpha;
+            if (v0 != 0.0) {
+                a_cm[k * m + k] = 1.0;
+                for (usize i = k + 1u; i < m; ++i) a_cm[k * m + i] /= v0;
+                f64 vtv = 1.0;
+                for (usize i = k + 1u; i < m; ++i) vtv += a_cm[k * m + i] * a_cm[k * m + i];
+                const f64 beta = 2.0 / vtv;
+
+                for (usize j = k + 1u; j < k_cols; ++j) {
+                    f64 dot = a_cm[j * m + k];
+                    for (usize i = k + 1u; i < m; ++i) dot += a_cm[k * m + i] * a_cm[j * m + i];
+                    const f64 s = beta * dot;
+                    a_cm[j * m + k] -= s;
+                    for (usize i = k + 1u; i < m; ++i) a_cm[j * m + i] -= s * a_cm[k * m + i];
+                }
+                {
+                    f64 dot = rhs[k];
+                    for (usize i = k + 1u; i < m; ++i) dot += a_cm[k * m + i] * rhs[i];
+                    const f64 s = beta * dot;
+                    rhs[k] -= s;
+                    for (usize i = k + 1u; i < m; ++i) rhs[i] -= s * a_cm[k * m + i];
+                }
+                a_cm[k * m + k] = alpha;
+            }
+        }
+        for (usize j = k + 1u; j < k_cols; ++j) {
+            f64 s = 0.0;
+            for (usize i = k + 1u; i < m; ++i) {
+                const f64 v = a_cm[j * m + i];
+                s += v * v;
+            }
+            col_n2[j] = s;
+        }
+    }
+
+    const f64 r00 = keel::abs(a_cm[0]);
+    const f64 tol = as<f64>(keel::max(m, k_cols)) * 2.220446049250313e-16 * r00;
+    usize rank = 0u;
+    if (r00 > 0.0) {
+        while (rank < k_lim && keel::abs(a_cm[rank * m + rank]) > tol) ++rank;
+    }
+    Array<f64> z(rank, 0.0, alloc);
+    for (usize ii = rank; ii-- > 0u;) {
+        f64 s = rhs[ii];
+        for (usize jj = ii + 1u; jj < rank; ++jj) s -= a_cm[jj * m + ii] * z[jj];
+        z[ii] = s / a_cm[ii * m + ii];
+    }
+    for (usize ii = 0u; ii < rank; ++ii) x_out[perm[ii]] = z[ii];
+}
+
+} // namespace
+
+Result<RainflowFullResult> rainflow_full(ArrayRef<f64> x, f64 fs, ArrayRef<f64> t,
+                                         bool is_ext, bool want_hist, Allocator* alloc) {
+    const usize n = x.size();
+    if (n < 3u) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < n; ++i) {
+        if (!keel::is_finite(x[i])) return ErrorCode::InvalidArgument;
+    }
+    if (!t.empty()) {
+        if (t.size() != n) return ErrorCode::InvalidArgument;
+        for (usize i = 0u; i < n; ++i) {
+            if (!keel::is_finite(t[i])) return ErrorCode::InvalidArgument;
+            if (i > 0u && !(t[i] > t[i - 1u])) return ErrorCode::InvalidArgument;
+        }
+    } else if (!keel::is_finite(fs) || fs < 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    struct Turn { f64 v = 0.0; usize idx = 0u; };
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<Turn> tp(scratch.allocator());
+    if (is_ext) {
+        tp.reserve(n);
+        for (usize i = 0u; i < n; ++i) tp.push_back(Turn{x[i], i});
+    } else {
+        Array<Turn> uniq(scratch.allocator());
+        uniq.reserve(n);
+        uniq.push_back(Turn{x[0], 0u});
+        for (usize i = 1u; i < n; ++i) {
+            if (x[i] != uniq[uniq.size() - 1u].v) uniq.push_back(Turn{x[i], i});
+        }
+        tp.push_back(uniq[0]);
+        for (usize i = 1u; i + 1u < uniq.size(); ++i) {
+            const f64 a = uniq[i - 1u].v, b = uniq[i].v, c = uniq[i + 1u].v;
+            if ((b > a && b > c) || (b < a && b < c)) tp.push_back(uniq[i]);
+        }
+        if (uniq.size() > 1u) tp.push_back(uniq[uniq.size() - 1u]);
+        else tp.push_back(Turn{x[n - 1u], n - 1u});
+    }
+
+    auto to_time = [&](usize idx) noexcept -> f64 {
+        if (!t.empty()) return t[idx];
+        if (fs > 0.0) return as<f64>(idx) / fs;
+        return as<f64>(idx + 1u);
+    };
+
+    Array<RainflowCycle> cyc(scratch.allocator());
+    Array<Turn> st(scratch.allocator());
+    for (usize ti = 0u; ti < tp.size(); ++ti) {
+        st.push_back(tp[ti]);
+        while (st.size() >= 3u) {
+            const usize m = st.size();
+            const f64 rx = keel::abs(st[m - 1u].v - st[m - 2u].v);
+            const f64 ry = keel::abs(st[m - 2u].v - st[m - 3u].v);
+            if (rx < ry) break;
+            if (m == 3u) {
+                cyc.push_back(RainflowCycle{0.5, keel::abs(st[0].v - st[1].v),
+                                            0.5 * (st[0].v + st[1].v),
+                                            to_time(st[0].idx), to_time(st[1].idx)});
+                st.erase(0);
+                break;
+            }
+            cyc.push_back(RainflowCycle{1.0, ry, 0.5 * (st[m - 2u].v + st[m - 3u].v),
+                                        to_time(st[m - 3u].idx), to_time(st[m - 2u].idx)});
+            st[m - 3u] = st[m - 1u];
+            st.resize(m - 2u);
+        }
+    }
+    for (usize i = 0u; i + 1u < st.size(); ++i) {
+        cyc.push_back(RainflowCycle{0.5, keel::abs(st[i].v - st[i + 1u].v),
+                                    0.5 * (st[i].v + st[i + 1u].v),
+                                    to_time(st[i].idx), to_time(st[i + 1u].idx)});
+    }
+
+    RainflowFullResult out(alloc);
+    const usize mc = cyc.size();
+    out.num_cycles = mc;
+    out.cycles = Array<f64>(mc * 5u, 0.0, alloc);
+    for (usize r = 0u; r < mc; ++r) {
+        out.cycles[0u * mc + r] = cyc[r].count;
+        out.cycles[1u * mc + r] = cyc[r].range;
+        out.cycles[2u * mc + r] = cyc[r].mean;
+        out.cycles[3u * mc + r] = cyc[r].start_idx;
+        out.cycles[4u * mc + r] = cyc[r].end_idx;
+    }
+    out.idx = Array<f64>(tp.size(), 0.0, alloc);
+    for (usize i = 0u; i < tp.size(); ++i) out.idx[i] = as<f64>(tp[i].idx + 1u);
+
+    if (want_hist) {
+        Array<f64> ranges(mc, 0.0, scratch.allocator());
+        Array<f64> means(mc, 0.0, scratch.allocator());
+        for (usize r = 0u; r < mc; ++r) {
+            ranges[r] = cyc[r].range;
+            means[r] = cyc[r].mean;
+        }
+        out.rmr = compute_auto_bin_edges(ranges.as_ref(), alloc);
+        out.rmm = compute_auto_bin_edges(means.as_ref(), alloc);
+        const usize nr = (out.rmr.size() >= 2u) ? (out.rmr.size() - 1u) : 0u;
+        const usize nm = (out.rmm.size() >= 2u) ? (out.rmm.size() - 1u) : 0u;
+        out.rm_rows = nr;
+        out.rm_cols = nm;
+        out.rm = Array<f64>(nr * nm, 0.0, alloc);
+        for (usize k = 0u; k < mc; ++k) {
+            const i64 br = find_hist_bin(ranges[k], out.rmr.as_ref());
+            const i64 bm = find_hist_bin(means[k], out.rmm.as_ref());
+            if (br >= 0 && bm >= 0) {
+                out.rm[as<usize>(bm) * nr + as<usize>(br)] += cyc[k].count;
+            }
+        }
+    }
+    return out;
+}
+
+Result<TachoRpmFullResult> tachorpm_full(ArrayRef<f64> x, f64 fs, const TachoRpmOptions& opts,
+                                         Allocator* alloc) {
+    const usize n = x.size();
+    if (n < 2u || !keel::is_finite(fs) || !(fs > 0.0) ||
+        !keel::is_finite(opts.ppr) || !(opts.ppr > 0.0) ||
+        !keel::is_finite(opts.output_fs) || opts.output_fs < 0.0 ||
+        opts.fit_points < 2) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < n; ++i) {
+        if (!keel::is_finite(x[i])) return ErrorCode::InvalidArgument;
+    }
+
+    PulseOptions popts;
+    popts.has_state_levels = opts.has_state_levels;
+    popts.low = opts.low;
+    popts.high = opts.high;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const MidCrossResult mc,
+                    midcross_ext(x, {}, fs, popts, scratch.allocator()));
+    const usize p_cnt = mc.crossings.size() / 2u;
+    if (p_cnt < 2u) return ErrorCode::InvalidArgument;
+
+    TachoRpmFullResult out(alloc);
+    out.tp = Array<f64>(p_cnt, 0.0, alloc);
+    for (usize k = 0u; k < p_cnt; ++k) {
+        out.tp[k] = 0.5 * (mc.crossings[2u * k] + mc.crossings[2u * k + 1u]);
+    }
+
+    const usize m = p_cnt - 1u;
+    Array<f64> tm(m, 0.0, scratch.allocator());
+    Array<f64> rpm_raw(m, 0.0, scratch.allocator());
+    for (usize k = 0u; k < m; ++k) {
+        const f64 dt = out.tp[k + 1u] - out.tp[k];
+        if (!(dt > 0.0)) return ErrorCode::InvalidArgument;
+        tm[k] = 0.5 * (out.tp[k] + out.tp[k + 1u]);
+        rpm_raw[k] = 60.0 / (dt * opts.ppr);
+    }
+
+    const f64 out_fs = (opts.output_fs > 0.0) ? opts.output_fs : fs;
+    const f64 t_end = as<f64>(n - 1u) / fs;
+    const usize n_out = as<usize>(keel::floor(t_end * out_fs + 1e-12)) + 1u;
+    out.time = Array<f64>(n_out, 0.0, alloc);
+    for (usize i = 0u; i < n_out; ++i) out.time[i] = as<f64>(i) / out_fs;
+    out.rpm = Array<f64>(n_out, 0.0, alloc);
+
+    if (m == 1u) {
+        for (usize i = 0u; i < n_out; ++i) out.rpm[i] = rpm_raw[0];
+        return out;
+    }
+
+    if (opts.fit_type == TachoFitType::Linear) {
+        stem::interp::Interp1Options iopts;
+        iopts.method = stem::interp::Interp1Method::Linear;
+        iopts.extrap = stem::interp::ExtrapMode::Method;
+        KEEL_TRY(stem::interp::interp1(tm.as_ref(), rpm_raw.as_ref(), out.time.as_ref(),
+                                       iopts, out.rpm.as_mut_ref(), scratch.allocator()));
+        return out;
+    }
+
+    const usize k_pts = as<usize>(opts.fit_points);
+    Array<f64> breaks(k_pts, 0.0, scratch.allocator());
+    const f64 t0 = tm[0], t1 = tm[m - 1u];
+    for (usize j = 0u; j < k_pts; ++j) {
+        breaks[j] = t0 + (t1 - t0) * (as<f64>(j) / as<f64>(k_pts - 1u));
+    }
+
+    const usize pieces = k_pts - 1u;
+    Array<f64> a_mat(m * k_pts, 0.0, scratch.allocator());
+    Array<f64> ej(k_pts, 0.0, scratch.allocator());
+    Array<f64> coefs(pieces * 4u, 0.0, scratch.allocator());
+    Array<f64> col_eval(m, 0.0, scratch.allocator());
+    for (usize j = 0u; j < k_pts; ++j) {
+        keel::zero_n(ej.data(), k_pts);
+        ej[j] = 1.0;
+        KEEL_TRY(stem::interp::spline_pp_coefs(
+            breaks.as_ref(), ej.as_ref(), MutMatRef<f64>(coefs.as_mut_ref(), pieces, 4u),
+            scratch.allocator()));
+        KEEL_TRY(stem::interp::ppval(
+            breaks.as_ref(), MatRef<f64>(coefs.as_ref(), pieces, 4u), tm.as_ref(),
+            col_eval.as_mut_ref()));
+        for (usize i = 0u; i < m; ++i) a_mat[j * m + i] = col_eval[i];
+    }
+
+    Array<f64> rhs(rpm_raw.as_ref(), scratch.allocator());
+    Array<f64> coeff(k_pts, 0.0, scratch.allocator());
+    solve_pivoted_qr_basic(m, k_pts, a_mat, rhs, coeff.as_mut_ref(), scratch.allocator());
+
+    KEEL_TRY(stem::interp::spline_pp_coefs(
+        breaks.as_ref(), coeff.as_ref(), MutMatRef<f64>(coefs.as_mut_ref(), pieces, 4u),
+        scratch.allocator()));
+    KEEL_TRY(stem::interp::ppval(
+        breaks.as_ref(), MatRef<f64>(coefs.as_ref(), pieces, 4u), out.time.as_ref(),
+        out.rpm.as_mut_ref()));
+    return out;
+}
+
+Result<TsaFullResult> tsa_full(ArrayRef<f64> x, ArrayRef<f64> t_in, f64 fs, ArrayRef<f64> tp,
+                               const TsaOptions& opts, Allocator* alloc) {
+    const usize nx = x.size();
+    const usize np = tp.size();
+    if (nx < 2u || np < 2u || opts.num_rotations < 1 || opts.resample_factor < 1 ||
+        !keel::is_finite(opts.pulses_per_rot) || !(opts.pulses_per_rot > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < nx; ++i) {
+        if (!keel::is_finite(x[i])) return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < np; ++i) {
+        if (!keel::is_finite(tp[i])) return ErrorCode::InvalidArgument;
+        if (i > 0u && !(tp[i] > tp[i - 1u])) return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(nx, 0.0, scratch.allocator());
+    f64 fs_eff = fs;
+    if (!t_in.empty()) {
+        if (t_in.size() != nx) return ErrorCode::InvalidArgument;
+        for (usize i = 0u; i < nx; ++i) {
+            if (!keel::is_finite(t_in[i])) return ErrorCode::InvalidArgument;
+            if (i > 0u && !(t_in[i] > t_in[i - 1u])) return ErrorCode::InvalidArgument;
+            tv[i] = t_in[i];
+        }
+        fs_eff = as<f64>(nx - 1u) / (tv[nx - 1u] - tv[0]);
+    } else {
+        if (!keel::is_finite(fs) || !(fs > 0.0)) return ErrorCode::InvalidArgument;
+        for (usize i = 0u; i < nx; ++i) tv[i] = as<f64>(i) / fs;
+        fs_eff = fs;
+    }
+
+    Array<f64> phi_p(np, 0.0, scratch.allocator());
+    for (usize k = 0u; k < np; ++k) phi_p[k] = as<f64>(k) / opts.pulses_per_rot;
+    const f64 max_phi = phi_p[np - 1u];
+    if (!(max_phi > 0.0)) return ErrorCode::InvalidArgument;
+    const f64 t_rot = (tp[np - 1u] - tp[0]) / max_phi;
+    if (!(t_rot > 0.0)) return ErrorCode::InvalidArgument;
+    const f64 rpm = 60.0 / t_rot;
+
+    const usize n_per_rot =
+        keel::max<usize>(1u, as<usize>(keel::floor(t_rot * fs_eff + 1e-12))) * as<usize>(opts.resample_factor);
+    const usize n_seg = n_per_rot * as<usize>(opts.num_rotations);
+    const usize total_rots = as<usize>(keel::floor(max_phi));
+    const usize n_avgs = total_rots / as<usize>(opts.num_rotations);
+
+    TsaFullResult out(alloc);
+    out.rpm = rpm;
+    out.phase = Array<f64>(n_seg, 0.0, alloc);
+    out.time = Array<f64>(n_seg, 0.0, alloc);
+    out.avg = Array<f64>(n_seg, 0.0, alloc);
+    for (usize k = 0u; k < n_seg; ++k) {
+        out.phase[k] = as<f64>(k) / as<f64>(n_per_rot);
+        out.time[k] = out.phase[k] * t_rot;
+    }
+    if (n_avgs == 0u) return out;
+
+    stem::interp::Interp1Options iopts;
+    switch (opts.method) {
+    case TsaMethod::Pchip:  iopts.method = stem::interp::Interp1Method::Pchip; break;
+    case TsaMethod::Spline: iopts.method = stem::interp::Interp1Method::Spline; break;
+    case TsaMethod::Cubic:  iopts.method = stem::interp::Interp1Method::Cubic; break;
+    default:                iopts.method = stem::interp::Interp1Method::Linear; break;
+    }
+    iopts.extrap = stem::interp::ExtrapMode::Method;
+
+    Array<f64> phi_q(n_seg, 0.0, scratch.allocator());
+    Array<f64> t_q(n_seg, 0.0, scratch.allocator());
+    Array<f64> seg(n_seg, 0.0, scratch.allocator());
+    usize valid_segs = 0u;
+    for (usize s = 0u; s < n_avgs; ++s) {
+        const f64 p0 = as<f64>(s * as<usize>(opts.num_rotations));
+        for (usize k = 0u; k < n_seg; ++k) phi_q[k] = p0 + out.phase[k];
+        KEEL_TRY(stem::interp::interp1(phi_p.as_ref(), tp, phi_q.as_ref(), t_q.as_mut_ref(),
+                                       scratch.allocator()));
+        if (t_q[0] < tv[0] || t_q[n_seg - 1u] > tv[nx - 1u]) continue;
+        KEEL_TRY(stem::interp::interp1(tv.as_ref(), x, t_q.as_ref(), iopts, seg.as_mut_ref(),
+                                       scratch.allocator()));
+        for (usize k = 0u; k < n_seg; ++k) out.avg[k] += seg[k];
+        ++valid_segs;
+    }
+    if (valid_segs > 0u) {
+        const f64 inv = 1.0 / as<f64>(valid_segs);
+        for (usize k = 0u; k < n_seg; ++k) out.avg[k] *= inv;
     }
     return out;
 }

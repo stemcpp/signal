@@ -839,6 +839,9 @@ Result<Array<SigRoi>> binmask2sigroi(ByteRef mask, Allocator* alloc) {
 
 Result<Array<u8>> sigroi2binmask(ArrayRef<SigRoi> rois, i64 len_user, Allocator* alloc) {
     if (len_user == 0) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < rois.size(); ++i) {
+        if (rois[i].start < 0 || rois[i].start > rois[i].end) return ErrorCode::InvalidArgument;
+    }
     i64 len = len_user;
     if (len < 0) {
         len = 0;
@@ -910,6 +913,7 @@ Result<Array<SigRoi>> mergesigroi(ArrayRef<SigRoi> rois, i64 sep, Allocator* all
 }
 
 Result<Array<SigRoi>> removesigroi(ArrayRef<SigRoi> rois, i64 max_len, Allocator* alloc) {
+    if (max_len < 0) return ErrorCode::InvalidArgument;
     Array<SigRoi> out(alloc);
     for (usize i = 0; i < rois.size(); ++i) {
         const i64 len = rois[i].end - rois[i].start + 1;
@@ -931,6 +935,51 @@ void sigrangebinmask_range(ArrayRef<f64> x, f64 lo, f64 hi, MutArrayRef<u8> out)
         const f64 v = x[i];
         out[i] = (v >= lo && v <= hi) ? u8{1} : u8{0};
     }
+}
+
+Error sigrangebinmask_bounds(ArrayRef<f64> x, MatRef<f64> bounds_m2, MutArrayRef<u8> out) noexcept {
+    const usize m = bounds_m2.rows();
+    const usize c = bounds_m2.cols();
+    if (c != 2u || out.size() < x.size()) return ErrorCode::InvalidArgument;
+    const f64* bp = bounds_m2.data();
+    for (usize r = 0u; r < m; ++r) {
+        const f64 lo = bp[r];
+        const f64 hi = bp[r + m];
+        if (keel::is_nan(lo) || keel::is_nan(hi) || lo > hi) return ErrorCode::InvalidArgument;
+    }
+    const usize n = x.size();
+    for (usize i = 0u; i < n; ++i) {
+        const f64 v = x[i];
+        u8 hit = 0u;
+        for (usize r = 0u; r < m; ++r) {
+            if (v >= bp[r] && v <= bp[r + m]) {
+                hit = 1u;
+                break;
+            }
+        }
+        out[i] = hit;
+    }
+    return Error::ok();
+}
+
+Result<Array<SigRoi>> parse_validate_rois_1based(MatRef<f64> roi_m2, bool require_positive,
+                                                   Allocator* alloc) {
+    const usize m = roi_m2.rows();
+    if (roi_m2.cols() != 2u) return ErrorCode::InvalidArgument;
+    Array<SigRoi> out(m, SigRoi{}, alloc);
+    const f64* bp = roi_m2.data();
+    for (usize r = 0u; r < m; ++r) {
+        const f64 sv = bp[r];
+        const f64 ev = bp[r + m];
+        if (!keel::is_finite(sv) || !keel::is_finite(ev)) return ErrorCode::InvalidArgument;
+        if (keel::floor(sv) != sv || keel::floor(ev) != ev) return ErrorCode::InvalidArgument;
+        const i64 s = as<i64>(sv);
+        const i64 e = as<i64>(ev);
+        if (require_positive && (s < 1 || e < 1)) return ErrorCode::InvalidArgument;
+        if (s > e) return ErrorCode::InvalidArgument;
+        out[r] = SigRoi{s - 1, e - 1};
+    }
+    return out;
 }
 
 Result<BufferFramesResult> buffer_frames(ArrayRef<f64> x, i32 frame_len, i32 overlap,

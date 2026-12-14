@@ -1819,6 +1819,75 @@ struct SfdrFullResult {
 [[nodiscard]] Result<TsaResult> tsa(ArrayRef<f64> x, f64 fs, ArrayRef<f64> rpm, f64 fs_rpm,
                                     i32 n_per_rev, Allocator* alloc = nullptr);
 
+enum class TachoFitType : u8 { Smooth = 0, Linear = 1 };
+
+struct TachoRpmOptions {
+    f64 ppr = 1.0;
+    bool has_state_levels = false;
+    f64 low = 0.0;
+    f64 high = 0.0;
+    f64 output_fs = 0.0;
+    TachoFitType fit_type = TachoFitType::Smooth;
+    i32 fit_points = 10;
+};
+
+struct TachoRpmFullResult {
+    Array<f64> rpm;
+    Array<f64> time;
+    Array<f64> tp;
+
+    TachoRpmFullResult() noexcept = default;
+    explicit TachoRpmFullResult(Allocator* alloc) noexcept : rpm(alloc), time(alloc), tp(alloc) {}
+    TachoRpmFullResult(Array<f64> r, Array<f64> t_in, Array<f64> tp_in) noexcept
+        : rpm(keel::move(r)), time(keel::move(t_in)), tp(keel::move(tp_in)) {}
+};
+
+struct RainflowFullResult {
+    Array<f64> cycles; // M x 5 column-major
+    usize num_cycles = 0;
+    Array<f64> rm;     // nr x nm column-major
+    usize rm_rows = 0;
+    usize rm_cols = 0;
+    Array<f64> rmr;
+    Array<f64> rmm;
+    Array<f64> idx;    // 1-based reversal indices
+
+    RainflowFullResult() noexcept = default;
+    explicit RainflowFullResult(Allocator* alloc) noexcept
+        : cycles(alloc), rm(alloc), rmr(alloc), rmm(alloc), idx(alloc) {}
+};
+
+enum class TsaMethod : u8 { Linear = 0, Pchip = 1, Spline = 2, Cubic = 3, Fft = 4 };
+
+struct TsaOptions {
+    TsaMethod method = TsaMethod::Linear;
+    i32 num_rotations = 1;
+    f64 pulses_per_rot = 1.0;
+    i32 resample_factor = 1;
+};
+
+struct TsaFullResult {
+    Array<f64> avg;
+    Array<f64> time;
+    Array<f64> phase;
+    f64 rpm = 0.0;
+
+    TsaFullResult() noexcept = default;
+    explicit TsaFullResult(Allocator* alloc) noexcept : avg(alloc), time(alloc), phase(alloc) {}
+    TsaFullResult(Array<f64> a, Array<f64> t_in, Array<f64> p_in, f64 r_in) noexcept
+        : avg(keel::move(a)), time(keel::move(t_in)), phase(keel::move(p_in)), rpm(r_in) {}
+};
+
+[[nodiscard]] Result<TachoRpmFullResult> tachorpm_full(ArrayRef<f64> x, f64 fs,
+                                                       const TachoRpmOptions& opts,
+                                                       Allocator* alloc = nullptr);
+[[nodiscard]] Result<RainflowFullResult> rainflow_full(ArrayRef<f64> x, f64 fs, ArrayRef<f64> t,
+                                                       bool is_ext, bool want_hist,
+                                                       Allocator* alloc = nullptr);
+[[nodiscard]] Result<TsaFullResult> tsa_full(ArrayRef<f64> x, ArrayRef<f64> t_in, f64 fs,
+                                             ArrayRef<f64> tp, const TsaOptions& opts,
+                                             Allocator* alloc = nullptr);
+
 // ============================================================================
 // Waveform Generation & Analog Modulation
 // ============================================================================
@@ -2237,6 +2306,49 @@ void pow2db(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] f64 slice_rssq(ArrayRef<f64> x) noexcept;
 [[nodiscard]] f64 slice_peak2peak(ArrayRef<f64> x) noexcept;
 [[nodiscard]] f64 slice_peak2rms(ArrayRef<f64> x) noexcept;
+
+[[nodiscard]] Error sigrangebinmask_bounds(ArrayRef<f64> x, MatRef<f64> bounds_m2,
+                                             MutArrayRef<u8> out) noexcept;
+[[nodiscard]] Result<Array<SigRoi>> parse_validate_rois_1based(MatRef<f64> roi_m2,
+                                                               bool require_positive,
+                                                               Allocator* alloc = nullptr);
+
+[[nodiscard]] bool has_negative(ArrayRef<f64> x) noexcept;
+void complex_abs(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error seqperiod_cols(MatRef<f64> x, f64 tol, MutArrayRef<f64> p_out,
+                                   MutArrayRef<f64> num_out) noexcept;
+
+enum class ZeroCrossMethod : u8 { Difference = 0, Comparison = 1 };
+enum class ZeroCrossEdge : u8 { Both = 0, Rising = 1, Falling = 2 };
+
+struct ZeroCrossRateOptions {
+    ZeroCrossMethod method = ZeroCrossMethod::Difference;
+    ZeroCrossEdge edge = ZeroCrossEdge::Both;
+    f64 level = 0.0;
+    f64 threshold = 0.0;
+    ArrayRef<f64> initial_state;
+    usize window_length = 0;
+    usize overlap_length = 0;
+};
+
+[[nodiscard]] Error zerocrossrate_cols(MatRef<f64> x, const ZeroCrossRateOptions& opts,
+                                       MutMatRef<f64> rate_out, MutMatRef<f64> count_out,
+                                       Allocator* alloc = nullptr);
+
+struct CusumAllResult {
+    Array<f64> iupper;
+    Array<f64> ilower;
+    Array<f64> uppersum;
+    Array<f64> lowersum;
+
+    CusumAllResult() noexcept = default;
+    explicit CusumAllResult(Allocator* alloc) noexcept
+        : iupper(alloc), ilower(alloc), uppersum(alloc), lowersum(alloc) {}
+};
+
+[[nodiscard]] Result<CusumAllResult> cusum_ext(ArrayRef<f64> x, f64 climit, f64 mshift,
+                                               Optional<f64> tmean, Optional<f64> tdev,
+                                               bool report_all, Allocator* alloc = nullptr);
 
 [[nodiscard]] usize seqperiod(ArrayRef<f64> x, f64 tol) noexcept;
 void zerocrossrate(ArrayRef<f64> x, f64 level, f64* rate_out, f64* count_out) noexcept;

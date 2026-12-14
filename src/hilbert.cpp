@@ -162,8 +162,8 @@ Error envelope_rms(ArrayRef<f64> x, usize window_len, MutArrayRef<f64> upper,
     }
     mean /= as<f64>(n);
 
-    const i64 left = as<i64>(window_len / 2);
-    const i64 right = as<i64>(window_len - 1) - left;
+    const i64 left = as<i64>((window_len - 1u) / 2u);
+    const i64 right = as<i64>(window_len / 2u);
     for (usize i = 0; i < n; ++i) {
         const i64 lo = keel::max(i64{0}, as<i64>(i) - left);
         const i64 hi = keel::min(as<i64>(n) - 1, as<i64>(i) + right);

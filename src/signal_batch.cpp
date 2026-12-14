@@ -1318,17 +1318,125 @@ usize seqperiod(ArrayRef<f64> x, f64 tol) noexcept {
     return n;
 }
 
+bool has_negative(ArrayRef<f64> x) noexcept {
+    for (usize i = 0u; i < x.size(); ++i) {
+        if (x[i] < 0.0) return true;
+    }
+    return false;
+}
+
+void complex_abs(ArrayRef<c64> x, MutArrayRef<f64> out) noexcept {
+    const usize n = keel::min(x.size(), out.size());
+    for (usize i = 0u; i < n; ++i) {
+        out[i] = keel::abs(x[i]);
+    }
+}
+
+Error seqperiod_cols(MatRef<f64> x, f64 tol, MutArrayRef<f64> p_out, MutArrayRef<f64> num_out) noexcept {
+    const usize m = x.rows();
+    const usize c = x.cols();
+    if (p_out.size() < c || num_out.size() < c) return ErrorCode::InvalidArgument;
+    for (usize col = 0u; col < c; ++col) {
+        const ArrayRef<f64> slice(x.data() + col * m, m);
+        const usize p = (m == 0u) ? 0u : seqperiod(slice, tol);
+        p_out[col] = as<f64>(p);
+        num_out[col] = (p > 0u) ? (as<f64>(m) / as<f64>(p)) : 0.0;
+    }
+    return Error::ok();
+}
+
+Error zerocrossrate_cols(MatRef<f64> x, const ZeroCrossRateOptions& opts, MutMatRef<f64> rate_out,
+                         MutMatRef<f64> count_out, Allocator* alloc) {
+    const usize m = x.rows();
+    const usize cols = x.cols();
+    if (m == 0u || cols == 0u) return Error::ok();
+    if (!keel::is_finite(opts.level) || !keel::is_finite(opts.threshold) || opts.threshold < 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize w = (opts.window_length == 0u) ? m : opts.window_length;
+    const usize ov = opts.overlap_length;
+    if (w == 0u || w > m || ov >= w) return ErrorCode::InvalidArgument;
+    if (!opts.initial_state.empty() && opts.initial_state.size() != 1u &&
+        opts.initial_state.size() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < opts.initial_state.size(); ++i) {
+        if (!keel::is_finite(opts.initial_state[i])) return ErrorCode::InvalidArgument;
+    }
+    const usize hop = w - ov;
+    const usize frames = (m - w) / hop + 1u;
+    if (rate_out.rows() != frames || rate_out.cols() != cols ||
+        count_out.rows() != frames || count_out.cols() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<i32> sgn(m + 1u, 0, scratch.allocator());
+    Array<f64> zc(m, 0.0, scratch.allocator());
+    const f64* xp = x.data();
+    f64* rp = rate_out.data();
+    f64* cp = count_out.data();
+
+    for (usize c = 0u; c < cols; ++c) {
+        const f64 init_c = opts.initial_state.empty()
+            ? 0.0
+            : (opts.initial_state.size() == 1u ? opts.initial_state[0] : opts.initial_state[c]);
+        auto to_sgn = [&](f64 val) noexcept -> i32 {
+            const f64 d = val - opts.level;
+            if (keel::abs(d) <= opts.threshold) return 0;
+            return (d > 0.0) ? 1 : -1;
+        };
+        sgn[0] = to_sgn(init_c);
+        for (usize i = 0u; i < m; ++i) sgn[i + 1u] = to_sgn(xp[c * m + i]);
+
+        if (opts.method == ZeroCrossMethod::Difference) {
+            for (usize i = 0u; i < m; ++i) {
+                const i32 d = sgn[i + 1u] - sgn[i];
+                if (opts.edge == ZeroCrossEdge::Both) {
+                    zc[i] = 0.5 * as<f64>(d >= 0 ? d : -d);
+                } else if (opts.edge == ZeroCrossEdge::Rising) {
+                    zc[i] = (d > 0) ? (0.5 * as<f64>(d)) : 0.0;
+                } else {
+                    zc[i] = (d < 0) ? (0.5 * as<f64>(-d)) : 0.0;
+                }
+            }
+        } else {
+            i32 prev_nz = sgn[0];
+            for (usize i = 0u; i < m; ++i) {
+                const i32 cur = sgn[i + 1u];
+                f64 hit = 0.0;
+                if (cur != 0) {
+                    if (prev_nz != 0 && cur != prev_nz) {
+                        if (opts.edge == ZeroCrossEdge::Both ||
+                            (opts.edge == ZeroCrossEdge::Rising && cur > 0) ||
+                            (opts.edge == ZeroCrossEdge::Falling && cur < 0)) {
+                            hit = 1.0;
+                        }
+                    }
+                    prev_nz = cur;
+                }
+                zc[i] = hit;
+            }
+        }
+
+        for (usize f = 0u; f < frames; ++f) {
+            const usize beg = f * hop;
+            f64 sum = 0.0;
+            for (usize i = beg; i < beg + w; ++i) sum += zc[i];
+            cp[c * frames + f] = sum;
+            rp[c * frames + f] = sum / as<f64>(w);
+        }
+    }
+    return Error::ok();
+}
+
 void zerocrossrate(ArrayRef<f64> x, f64 level, f64* rate_out, f64* count_out) noexcept {
     const usize n = x.size();
     if (n <= 1u) {
         const f64 cnt = (n == 0u) ? 0.0 : 0.5;
         const f64 rate = (n == 0u) ? 0.0 : (cnt / as<f64>(n));
-        if (rate_out) {
-            *rate_out = rate;
-        }
-        if (count_out) {
-            *count_out = cnt;
-        }
+        if (rate_out) *rate_out = rate;
+        if (count_out) *count_out = cnt;
         return;
     }
     i64 crossings = 0;
@@ -1337,82 +1445,102 @@ void zerocrossrate(ArrayRef<f64> x, f64 level, f64* rate_out, f64* count_out) no
     for (usize i = 1u; i < n; ++i) {
         const f64 v = x[i] - level;
         const i32 s = (v > 0.0) ? 1 : (v < 0.0 ? -1 : 0);
-        if (s != 0 && prev_sign != 0 && s != prev_sign) {
-            ++crossings;
-        }
-        if (s != 0) {
-            prev_sign = s;
-        }
+        if (s != 0 && prev_sign != 0 && s != prev_sign) ++crossings;
+        if (s != 0) prev_sign = s;
     }
     const f64 count = as<f64>(crossings) + 0.5;
-    if (rate_out) {
-        *rate_out = count / as<f64>(n);
-    }
-    if (count_out) {
-        *count_out = count;
-    }
+    if (rate_out) *rate_out = count / as<f64>(n);
+    if (count_out) *count_out = count;
 }
 
 void cusum(ArrayRef<f64> x, f64 climit, f64 mshift, Optional<f64> tmean, Optional<f64> tdev,
            MutArrayRef<f64> uppersum, MutArrayRef<f64> lowersum,
            i64* iupper_first, i64* ilower_first) noexcept {
     const usize n = x.size();
-    if (iupper_first) {
-        *iupper_first = -1;
-    }
-    if (ilower_first) {
-        *ilower_first = -1;
-    }
-    if (n == 0u || uppersum.size() < n || lowersum.size() < n) {
-        return;
-    }
+    if (iupper_first) *iupper_first = -1;
+    if (ilower_first) *ilower_first = -1;
+    if (n == 0u || uppersum.size() < n || lowersum.size() < n) return;
     const usize base_n = keel::min<usize>(25u, n);
     f64 tmean_eff = tmean.value_or(0.0);
     f64 tdev_eff = tdev.value_or(0.0);
     if (!tmean.has_value() || !tdev.has_value()) {
         f64 sum = 0.0;
-        f64 sumsq = 0.0;
-        for (usize i = 0u; i < base_n; ++i) {
-            const f64 v = x[i];
-            sum += v;
-            sumsq += v * v;
-        }
+        for (usize i = 0u; i < base_n; ++i) sum += x[i];
         const f64 m = sum / as<f64>(base_n);
-        if (!tmean.has_value()) {
-            tmean_eff = m;
-        }
+        if (!tmean.has_value()) tmean_eff = m;
         if (!tdev.has_value()) {
-            const f64 var = (sumsq - as<f64>(base_n) * m * m) / as<f64>(base_n > 1u ? base_n - 1u : 1u);
+            f64 var_acc = 0.0;
+            for (usize i = 0u; i < base_n; ++i) {
+                const f64 d = x[i] - tmean_eff;
+                var_acc += d * d;
+            }
+            const f64 var = var_acc / as<f64>(base_n > 1u ? base_n - 1u : 1u);
             tdev_eff = keel::sqrt(keel::max(0.0, var));
         }
     }
-    if (tdev_eff <= 0.0) {
-        tdev_eff = 1.0;
-    }
-    f64 up = 0.0;
-    f64 lo = 0.0;
-    i64 iup = -1;
-    i64 ilo = -1;
-    const f64 half_shift = 0.5 * mshift;
+    f64 up = 0.0, lo = 0.0;
+    i64 iup = -1, ilo = -1;
+    const f64 k_shift = 0.5 * mshift * tdev_eff;
+    const f64 thr = climit * tdev_eff;
     for (usize i = 0u; i < n; ++i) {
-        const f64 z = (x[i] - tmean_eff) / tdev_eff;
-        up = keel::max(0.0, up + z - half_shift);
-        lo = keel::max(0.0, lo - z - half_shift);
+        const f64 dx = x[i] - tmean_eff;
+        up = keel::max(0.0, up + dx - k_shift);
+        lo = keel::min(0.0, lo + dx + k_shift);
         uppersum[i] = up;
         lowersum[i] = lo;
-        if (iup < 0 && up > climit) {
-            iup = as<i64>(i + 1u);
+        if (iup < 0 && up > thr) iup = as<i64>(i + 1u);
+        if (ilo < 0 && lo < -thr) ilo = as<i64>(i + 1u);
+    }
+    if (iupper_first) *iupper_first = iup;
+    if (ilower_first) *ilower_first = ilo;
+}
+
+Result<CusumAllResult> cusum_ext(ArrayRef<f64> x, f64 climit, f64 mshift,
+                                 Optional<f64> tmean, Optional<f64> tdev,
+                                 bool report_all, Allocator* alloc) {
+    if (!keel::is_finite(climit) || !(climit > 0.0) || !keel::is_finite(mshift) || !(mshift > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (tmean.has_value() && !keel::is_finite(*tmean)) return ErrorCode::InvalidArgument;
+    if (tdev.has_value() && (!keel::is_finite(*tdev) || !(*tdev > 0.0))) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = x.size();
+    CusumAllResult out(alloc);
+    out.uppersum = Array<f64>(n, 0.0, alloc);
+    out.lowersum = Array<f64>(n, 0.0, alloc);
+    if (n == 0u) return out;
+    const usize base_n = keel::min<usize>(25u, n);
+    f64 tmean_eff = tmean.value_or(0.0);
+    f64 tdev_eff = tdev.value_or(0.0);
+    if (!tmean.has_value() || !tdev.has_value()) {
+        f64 sum = 0.0;
+        for (usize i = 0u; i < base_n; ++i) sum += x[i];
+        const f64 m = sum / as<f64>(base_n);
+        if (!tmean.has_value()) tmean_eff = m;
+        if (!tdev.has_value()) {
+            f64 var_acc = 0.0;
+            for (usize i = 0u; i < base_n; ++i) {
+                const f64 d = x[i] - tmean_eff;
+                var_acc += d * d;
+            }
+            const f64 var = var_acc / as<f64>(base_n > 1u ? base_n - 1u : 1u);
+            tdev_eff = keel::sqrt(keel::max(0.0, var));
         }
-        if (ilo < 0 && lo > climit) {
-            ilo = as<i64>(i + 1u);
-        }
     }
-    if (iupper_first) {
-        *iupper_first = iup;
+    f64 up = 0.0, lo = 0.0;
+    const f64 k_shift = 0.5 * mshift * tdev_eff;
+    const f64 thr = climit * tdev_eff;
+    for (usize i = 0u; i < n; ++i) {
+        const f64 dx = x[i] - tmean_eff;
+        up = keel::max(0.0, up + dx - k_shift);
+        lo = keel::min(0.0, lo + dx + k_shift);
+        out.uppersum[i] = up;
+        out.lowersum[i] = lo;
+        if (up > thr && (report_all || out.iupper.empty())) out.iupper.push_back(as<f64>(i + 1u));
+        if (lo < -thr && (report_all || out.ilower.empty())) out.ilower.push_back(as<f64>(i + 1u));
     }
-    if (ilower_first) {
-        *ilower_first = ilo;
-    }
+    return out;
 }
 
 void sigroi_to_col_pairs(ArrayRef<SigRoi> rois, MutMatRef<f64> out) noexcept {
