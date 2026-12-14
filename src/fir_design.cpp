@@ -373,6 +373,7 @@ Error firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFty
         return ErrorCode::InvalidArgument;
     }
 
+    const f64 sgn = (ftype == FirFtype::Hilbert) ? -1.0 : 1.0;
     if (!odd_n && !anti_sym) {
         const usize M = as<usize>(order / 2);
         out_b[M] = c[0];
@@ -392,14 +393,14 @@ Error firls(i32 order, ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64> w, FirFty
         const usize M = as<usize>(order / 2);
         out_b[M] = 0.0;
         for (usize k = 0; k < M; ++k) {
-            const f64 v = 0.5 * c[k];
+            const f64 v = sgn * 0.5 * c[k];
             out_b[M - (k + 1)] = v;
             out_b[M + (k + 1)] = -v;
         }
     } else {
         const usize M = as<usize>((order - 1) / 2);
         for (usize k = 0; k <= M; ++k) {
-            const f64 v = 0.5 * c[k];
+            const f64 v = sgn * 0.5 * c[k];
             out_b[M - k] = v;
             out_b[M + 1 + k] = -v;
         }

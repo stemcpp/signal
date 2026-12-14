@@ -409,4 +409,55 @@ Result<Array<c32>> resample(ArrayRef<c32> x, usize p, usize q, i32 n_order, f64 
     return y;
 }
 
+Result<Array<f64>> intfilt_lagrange(usize r, usize n, Allocator* alloc) {
+    if (r < 1 || n < 1) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool is_odd = (n % 2 == 1);
+    const usize len = is_odd ? ((n + 1) * r - 1) : ((n + 1) * r);
+    Array<f64> h(len, 0.0, alloc);
+    if (is_odd) {
+        const i64 m_half = as<i64>((n + 1) / 2);
+        const i64 lo = -(m_half - 1);
+        const i64 hi = m_half;
+        const i64 mid = as<i64>(((n + 1) * r) / 2) - 1;
+        h[as<usize>(mid)] = 1.0;
+        for (usize p = 1; p < r; ++p) {
+            const f64 t = as<f64>(p) / as<f64>(r);
+            for (i64 k = lo; k <= hi; ++k) {
+                f64 lk = 1.0;
+                for (i64 m = lo; m <= hi; ++m) {
+                    if (m != k) {
+                        lk *= (t - as<f64>(m)) / as<f64>(k - m);
+                    }
+                }
+                const i64 idx = mid + as<i64>(p) - k * as<i64>(r);
+                if (idx >= 0 && as<usize>(idx) < len) {
+                    h[as<usize>(idx)] = lk;
+                }
+            }
+        }
+    } else {
+        const i64 m_c = as<i64>(n / 2);
+        const i64 n_i = as<i64>(n);
+        h[as<usize>(m_c * as<i64>(r))] = 1.0;
+        for (usize p = 1; p < r; ++p) {
+            const f64 t = as<f64>(m_c) + as<f64>(p) / as<f64>(r);
+            for (i64 k = 0; k <= n_i; ++k) {
+                f64 lk = 1.0;
+                for (i64 m = 0; m <= n_i; ++m) {
+                    if (m != k) {
+                        lk *= (t - as<f64>(m)) / as<f64>(k - m);
+                    }
+                }
+                const i64 idx = (n_i - k) * as<i64>(r) + as<i64>(p);
+                if (idx >= 0 && as<usize>(idx) < len) {
+                    h[as<usize>(idx)] = lk;
+                }
+            }
+        }
+    }
+    return h;
+}
+
 } // namespace stem::signal

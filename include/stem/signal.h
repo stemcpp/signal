@@ -635,6 +635,8 @@ struct KaiserOrdResult {
                                              f64 fp = 0.0, Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, f64 tol,
+                                        Allocator* alloc = nullptr);
 
 // Analog frequency response H(j*w) = b(j*w) / a(j*w).
 [[nodiscard]] Error freqs(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> w,
@@ -922,6 +924,36 @@ struct StateSpaceResult {
                                              Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
                                      Allocator* alloc = nullptr);
+
+// State-space cascade realization, analog frequency transformations, bilinear, and IIR SS designs.
+[[nodiscard]] Result<StateSpaceResult> zp2ss_cascade(ArrayRef<c64> z, ArrayRef<c64> p, f64 k,
+                                                     Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> lp2lp_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c,
+                                                f64 d, f64 wo, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> lp2hp_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c,
+                                                f64 d, f64 wo, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> lp2bp_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c,
+                                                f64 d, f64 wo, f64 bw, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> lp2bs_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c,
+                                                f64 d, f64 wo, f64 bw, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> bilinear_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c,
+                                                   f64 d, f64 fs, f64 fp = 0.0,
+                                                   Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> butter_ss(i32 n, ArrayRef<f64> wn, FilterType ftype,
+                                                 bool analog = false, Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> cheby1_ss(i32 n, f64 rp_db, ArrayRef<f64> wn,
+                                                 FilterType ftype, bool analog = false,
+                                                 Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> cheby2_ss(i32 n, f64 rs_db, ArrayRef<f64> wn,
+                                                 FilterType ftype, bool analog = false,
+                                                 Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> ellip_ss(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn,
+                                                FilterType ftype, bool analog = false,
+                                                Allocator* alloc = nullptr);
+[[nodiscard]] Result<StateSpaceResult> besself_ss(i32 n, ArrayRef<f64> wn, FilterType ftype,
+                                                  bool analog = true,
+                                                  BesselNorm norm = BesselNorm::Phase,
+                                                  Allocator* alloc = nullptr);
 
 // Scale cascaded transfer-function numerator rows (`K x Q` column-major) by `sv`
 // (`sv.size() == 1` overall scalar or `sv.size() == K + 1` per-section + overall scale).
@@ -1609,6 +1641,7 @@ void deinterleave_complex(ArrayRef<c64> z, MutArrayRef<f64> re, MutArrayRef<f64>
 
 [[nodiscard]] Error intfilt_band_spec(usize r, usize n, f64 alpha, Array<f64>& out_f2,
                                       Array<f64>& out_m, Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> intfilt_lagrange(usize r, usize n, Allocator* alloc = nullptr);
 
 [[nodiscard]] bool sos_has_zero_a0(MatRef<f64> sos) noexcept;
 [[nodiscard]] Error sosfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y,

@@ -19,16 +19,20 @@ struct KeyedRoot {
 };
 
 Array<c64> order_roots_canonical(ArrayRef<c64> v, bool by_abs_real, bool key_desc, bool neg_first,
-                                 Allocator* out_alloc, Allocator* scratch_alloc) {
+                                 Allocator* out_alloc, Allocator* scratch_alloc,
+                                 bool reals_first = false) {
+    auto is_near_real = [](c64 r) noexcept {
+        return keel::abs(r.imag()) <= 1e-14 * (1.0 + keel::abs(r.real()));
+    };
     Array<KeyedRoot> uppers(scratch_alloc);
     Array<c64> reals(scratch_alloc);
     Array<u8> used(v.size(), u8{0}, scratch_alloc);
     for (usize i = 0; i < v.size(); ++i) {
-        if (used[i] != 0 || v[i].imag() == 0.0) {
+        if (used[i] != 0 || is_near_real(v[i])) {
             continue;
         }
         for (usize j = i + 1; j < v.size(); ++j) {
-            if (used[j] != 0) {
+            if (used[j] != 0 || is_near_real(v[j])) {
                 continue;
             }
             if (keel::abs(v[j] - keel::conj(v[i])) <= 1e-10 * (1.0 + keel::abs(v[i]))) {
@@ -43,7 +47,7 @@ Array<c64> order_roots_canonical(ArrayRef<c64> v, bool by_abs_real, bool key_des
     }
     for (usize i = 0; i < v.size(); ++i) {
         if (used[i] == 0) {
-            reals.push_back(v[i]);
+            reals.push_back(is_near_real(v[i]) ? c64(v[i].real(), 0.0) : v[i]);
         }
     }
     keel::sort(uppers, [key_desc](const KeyedRoot& a, const KeyedRoot& b) noexcept {
@@ -54,14 +58,21 @@ Array<c64> order_roots_canonical(ArrayRef<c64> v, bool by_abs_real, bool key_des
     });
     Array<c64> out(out_alloc);
     out.reserve(v.size());
+    if (reals_first) {
+        for (usize i = 0; i < reals.size(); ++i) {
+            out.push_back(reals[i]);
+        }
+    }
     for (usize i = 0; i < uppers.size(); ++i) {
         const c64 up = uppers[i].up;
         const c64 lo = keel::conj(up);
         out.push_back(neg_first ? lo : up);
         out.push_back(neg_first ? up : lo);
     }
-    for (usize i = 0; i < reals.size(); ++i) {
-        out.push_back(reals[i]);
+    if (!reals_first) {
+        for (usize i = 0; i < reals.size(); ++i) {
+            out.push_back(reals[i]);
+        }
     }
     return out;
 }
@@ -481,10 +492,17 @@ Result<ZpkResult> transform_proto_zpk(const ZpkResult& proto, ArrayRef<f64> wn, 
         return xform_res.error();
     }
     if (analog) {
-        return xform_res;
+        ZpkResult out = keel::move(xform_res).value();
+        out.p = order_roots_canonical(out.p.as_ref(), false, true, false, alloc,
+                                      scratch.allocator(), false);
+        return out;
     }
     const ZpkResult& xform = xform_res.value();
-    return bilinear_zpk(xform.z.as_ref(), xform.p.as_ref(), xform.k, 1.0, 0.0, alloc);
+    KEEL_TRY_ASSIGN(ZpkResult dig,
+                    bilinear_zpk(xform.z.as_ref(), xform.p.as_ref(), xform.k, 1.0, 0.0, alloc));
+    dig.p = order_roots_canonical(dig.p.as_ref(), false, true, false, alloc,
+                                  scratch.allocator(), false);
+    return dig;
 }
 
 Result<TfResult> finish_iir_design(const ZpkResult& proto, ArrayRef<f64> wn, FilterType ftype,
@@ -570,6 +588,7 @@ inline f64 dewarp_wp(f64 omega, bool analog) noexcept {
 
 struct OrdNorm {
     f64 ratio = 0.0;
+    f64 wo_passband = 0.0;
     f64 wo_stopband = 0.0;
     f64 wo_low = 0.0;
     f64 wo_high = 0.0;
@@ -600,6 +619,7 @@ Error normalise_ord(ArrayRef<f64> wp, ArrayRef<f64> ws, bool analog, OrdNorm& n,
             n.ftype = FilterType::Highpass;
             n.ratio = op / os;
         }
+        n.wo_passband = op;
         n.wo_stopband = os;
         return Error::ok();
     }
@@ -789,8 +809,8 @@ Result<ZpkResult> besselap(i32 n, BesselNorm norm, Allocator* alloc) {
     }
 
     if (norm == BesselNorm::Delay) {
-        out.p = order_roots_canonical(poles.as_ref(), false, true, false, alloc,
-                                      scratch.allocator());
+        out.p = order_roots_canonical(poles.as_ref(), false, true, true, alloc,
+                                      scratch.allocator(), true);
         out.k = keel::exp(log_b0);
         return out;
     }
@@ -801,8 +821,8 @@ Result<ZpkResult> besselap(i32 n, BesselNorm norm, Allocator* alloc) {
     }
 
     if (norm == BesselNorm::Phase) {
-        out.p = order_roots_canonical(poles.as_ref(), false, true, false, alloc,
-                                      scratch.allocator());
+        out.p = order_roots_canonical(poles.as_ref(), false, true, true, alloc,
+                                      scratch.allocator(), true);
         out.k = 1.0;
         return out;
     }
@@ -813,7 +833,8 @@ Result<ZpkResult> besselap(i32 n, BesselNorm norm, Allocator* alloc) {
     for (usize i = 0; i < poles.size(); ++i) {
         poles[i] *= inv_w;
     }
-    out.p = order_roots_canonical(poles.as_ref(), false, true, false, alloc, scratch.allocator());
+    out.p = order_roots_canonical(poles.as_ref(), false, true, true, alloc,
+                                  scratch.allocator(), true);
     out.k = keel::exp(-as<f64>(n) * keel::log(w_3db));
     return out;
 }
@@ -1055,6 +1076,7 @@ Result<ZpkResult> bilinear_zpk(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 fs, 
 
     const usize nz = z.size();
     const usize np = p.size();
+    const usize n_inf = np - nz;
     ZpkResult out{
         Array<c64>(np, c64(-1.0, 0.0), alloc),
         Array<c64>(np, c64(0.0, 0.0), alloc),
@@ -1070,7 +1092,7 @@ Result<ZpkResult> bilinear_zpk(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 fs, 
         if (!(keel::abs(den) > 0.0)) {
             return ErrorCode::InvalidArgument;
         }
-        out.z[i] = (cfs2 + z[i]) / den;
+        out.z[n_inf + i] = (cfs2 + z[i]) / den;
         num_terms[i] = den;
     }
     for (usize j = 0; j < np; ++j) {
@@ -1081,6 +1103,21 @@ Result<ZpkResult> bilinear_zpk(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 fs, 
         out.p[j] = (cfs2 + p[j]) / den;
         den_terms[j] = den;
     }
+    auto flip_neg_conj_pairs = [](MutArrayRef<c64> arr) noexcept {
+        for (usize i = 0; i + 1 < arr.size(); ++i) {
+            if (arr[i].imag() < -1e-12 &&
+                keel::abs(arr[i + 1] - keel::conj(arr[i])) <= 1e-10 * (1.0 + keel::abs(arr[i]))) {
+                const c64 tmp = arr[i];
+                arr[i] = arr[i + 1];
+                arr[i + 1] = tmp;
+                ++i;
+            }
+        }
+    };
+    if (nz > 1) {
+        flip_neg_conj_pairs(out.z.as_mut_ref().slice(n_inf, nz));
+    }
+    flip_neg_conj_pairs(out.p.as_mut_ref());
 
     out.k = safe_scaled_ratio_gain(k, num_terms.as_ref(), den_terms.as_ref());
     if (!keel::is_finite(out.k)) {
@@ -1090,7 +1127,24 @@ Result<ZpkResult> bilinear_zpk(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 fs, 
 }
 
 Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, Allocator* alloc) {
-    if (a.size() < 2 || b.size() >= a.size() || !(fs > 0.0)) {
+    return impinvar(b, a, fs, 1e-3, alloc);
+}
+
+Result<TfResult> impinvar(ArrayRef<f64> b_in, ArrayRef<f64> a_in, f64 fs, f64 tol,
+                          Allocator* alloc) {
+    if (!keel::is_finite(fs) || !(fs > 0.0) || !keel::is_finite(tol) || !(tol > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    auto strip_lead = [](ArrayRef<f64> v) noexcept -> ArrayRef<f64> {
+        usize start = 0;
+        while (start + 1 < v.size() && v[start] == 0.0) {
+            ++start;
+        }
+        return v.slice(start, v.size() - start);
+    };
+    const ArrayRef<f64> b = strip_lead(b_in);
+    const ArrayRef<f64> a = strip_lead(a_in);
+    if (a.size() < 2 || b.empty() || b.size() >= a.size()) {
         return ErrorCode::InvalidArgument;
     }
     const i32 n = as<i32>(a.size()) - 1;
@@ -1104,9 +1158,8 @@ Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, Allocator* a
         return ErrorCode::InvalidArgument;
     }
 
-    constexpr f64 kPtol = 1e-3;
     auto same_pole = [&](c64 q, c64 p) noexcept {
-        return keel::abs(q - p) <= kPtol * keel::max(1.0, keel::abs(p));
+        return keel::abs(q - p) <= tol * keel::max(1.0, keel::abs(p));
     };
     Array<c64> distinct(s_alloc);
     Array<i32> mult(s_alloc);
@@ -1238,7 +1291,8 @@ Result<TfResult> impinvar(ArrayRef<f64> b, ArrayRef<f64> a, f64 fs, Allocator* a
         }
     }
 
-    TfResult out{Array<f64>(as<usize>(n), 0.0, alloc), Array<f64>(as<usize>(n + 1), 0.0, alloc)};
+    const usize out_b_len = keel::max(as<usize>(n), keel::min(b_in.size(), as<usize>(n + 1)));
+    TfResult out{Array<f64>(out_b_len, 0.0, alloc), Array<f64>(as<usize>(n + 1), 0.0, alloc)};
     for (usize i = 0; i <= as<usize>(n); ++i) out.a[i] = ad[i].real();
     for (usize i = 0; i < as<usize>(n); ++i) out.b[i] = bd[i].real();
     return out;
@@ -1457,7 +1511,26 @@ Result<OrderResult> cheb2ord(ArrayRef<f64> wp, ArrayRef<f64> ws, f64 rp_db, f64 
     out.order = keel::max<i32>(
         1, as<i32>(keel::ceil(keel::acosh(keel::sqrt(gs_lin / gp_lin)) / keel::acosh(norm.ratio))));
     out.wn_count = ws.size();
-    for (usize i = 0; i < ws.size(); ++i) out.wn[i] = ws[i];
+    if (!analog) {
+        for (usize i = 0; i < ws.size(); ++i) out.wn[i] = ws[i];
+        return out;
+    }
+
+    const f64 new_freq =
+        keel::cosh(keel::acosh(keel::sqrt(gs_lin / gp_lin)) / as<f64>(out.order));
+    if (norm.ftype == FilterType::Lowpass) {
+        out.wn[0] = norm.wo_passband * new_freq;
+    } else if (norm.ftype == FilterType::Highpass) {
+        out.wn[0] = norm.wo_passband / new_freq;
+    } else {
+        const f64 wo2 = norm.wo_low * norm.wo_high;
+        const f64 bw = norm.wo_high - norm.wo_low;
+        const f64 bw_eff =
+            (norm.ftype == FilterType::Bandpass) ? (new_freq * bw) : (bw / new_freq);
+        const f64 w2 = 0.5 * (bw_eff + keel::sqrt(bw_eff * bw_eff + 4.0 * wo2));
+        out.wn[0] = wo2 / w2;
+        out.wn[1] = w2;
+    }
     return out;
 }
 
@@ -1646,6 +1719,516 @@ Result<KaiserOrdResult> kaiserord(ArrayRef<f64> f, ArrayRef<f64> a, ArrayRef<f64
         out.wn[i] = fcuts[2 * i] + fcuts[2 * i + 1];
     }
     return out;
+}
+
+// ============================================================================
+// State-Space Realization, Frequency Transforms & Bilinear Transform
+// ============================================================================
+
+namespace {
+
+bool solve_linear_cm(usize n, usize rhs_cols, MutArrayRef<f64> a_cm,
+                     MutArrayRef<f64> b_cm) noexcept {
+    if (n == 0) return true;
+    for (usize k = 0; k < n; ++k) {
+        usize piv = k;
+        f64 best = keel::abs(a_cm[k + k * n]);
+        for (usize r = k + 1; r < n; ++r) {
+            const f64 v = keel::abs(a_cm[r + k * n]);
+            if (v > best) {
+                best = v;
+                piv = r;
+            }
+        }
+        if (!(best > 1e-300)) return false;
+        if (piv != k) {
+            for (usize c = k; c < n; ++c) {
+                keel::swap(a_cm[k + c * n], a_cm[piv + c * n]);
+            }
+            for (usize c = 0; c < rhs_cols; ++c) {
+                keel::swap(b_cm[k + c * n], b_cm[piv + c * n]);
+            }
+        }
+        const f64 diag = a_cm[k + k * n];
+        for (usize r = k + 1; r < n; ++r) {
+            const f64 f = a_cm[r + k * n] / diag;
+            a_cm[r + k * n] = 0.0;
+            for (usize c = k + 1; c < n; ++c) {
+                a_cm[r + c * n] -= f * a_cm[k + c * n];
+            }
+            for (usize c = 0; c < rhs_cols; ++c) {
+                b_cm[r + c * n] -= f * b_cm[k + c * n];
+            }
+        }
+    }
+    for (usize c = 0; c < rhs_cols; ++c) {
+        for (usize i = n; i-- > 0;) {
+            f64 s = b_cm[i + c * n];
+            for (usize k = i + 1; k < n; ++k) {
+                s -= a_cm[i + k * n] * b_cm[k + c * n];
+            }
+            b_cm[i + c * n] = s / a_cm[i + i * n];
+        }
+    }
+    return true;
+}
+
+bool invert_matrix_cm(MatRef<f64> a, MutArrayRef<f64> a_inv_cm, Allocator* salloc) {
+    const usize n = a.rows();
+    if (a.cols() != n || a_inv_cm.size() != n * n) return false;
+    Array<f64> work(n * n, 0.0, salloc);
+    for (usize c = 0; c < n; ++c) {
+        for (usize r = 0; r < n; ++r) {
+            work[r + c * n] = a(r, c);
+            a_inv_cm[r + c * n] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    return solve_linear_cm(n, n, work.as_mut_ref(), a_inv_cm);
+}
+
+void cascade_append(Array<f64>& a1, Array<f64>& b1, Array<f64>& c1, f64& d1, usize& ord1,
+                    const f64* a2, const f64* b2, const f64* c2, f64 d2, usize ord2,
+                    Allocator* salloc) {
+    if (ord1 == 0) {
+        a1.resize(ord2 * ord2);
+        b1.resize(ord2);
+        c1.resize(ord2);
+        for (usize i = 0; i < ord2 * ord2; ++i) a1[i] = a2[i];
+        for (usize i = 0; i < ord2; ++i) {
+            b1[i] = b2[i];
+            c1[i] = c2[i];
+        }
+        d1 = d2;
+        ord1 = ord2;
+        return;
+    }
+    const usize new_ord = ord1 + ord2;
+    Array<f64> na(new_ord * new_ord, 0.0, salloc);
+    Array<f64> nb(new_ord, 0.0, salloc);
+    Array<f64> nc(new_ord, 0.0, salloc);
+
+    for (usize c = 0; c < ord1; ++c) {
+        for (usize r = 0; r < ord1; ++r) {
+            na[r + c * new_ord] = a1[r + c * ord1];
+        }
+        for (usize r = 0; r < ord2; ++r) {
+            na[(ord1 + r) + c * new_ord] = b2[r] * c1[c];
+        }
+    }
+    for (usize c = 0; c < ord2; ++c) {
+        for (usize r = 0; r < ord2; ++r) {
+            na[(ord1 + r) + (ord1 + c) * new_ord] = a2[r + c * ord2];
+        }
+    }
+    for (usize r = 0; r < ord1; ++r) {
+        nb[r] = b1[r];
+        nc[r] = d2 * c1[r];
+    }
+    for (usize r = 0; r < ord2; ++r) {
+        nb[ord1 + r] = b2[r] * d1;
+        nc[ord1 + r] = c2[r];
+    }
+    d1 *= d2;
+    ord1 = new_ord;
+    a1 = keel::move(na);
+    b1 = keel::move(nb);
+    c1 = keel::move(nc);
+}
+
+void split_roots(ArrayRef<c64> v, Array<f64>& reals, Array<c64>& pair_ups, Allocator* salloc) {
+    Array<u8> used(v.size(), u8{0}, salloc);
+    for (usize i = 0; i < v.size(); ++i) {
+        if (used[i] != 0) continue;
+        if (keel::abs(v[i].imag()) <= 1e-12) {
+            used[i] = 1;
+            reals.push_back(v[i].real());
+            continue;
+        }
+        bool paired = false;
+        for (usize j = i + 1; j < v.size(); ++j) {
+            if (used[j] == 0 &&
+                keel::abs(v[j] - keel::conj(v[i])) <= 1e-10 * (1.0 + keel::abs(v[i]))) {
+                used[i] = 1;
+                used[j] = 1;
+                const c64 up = (v[i].imag() >= 0.0) ? v[i] : v[j];
+                pair_ups.push_back(up);
+                paired = true;
+                break;
+            }
+        }
+        if (!paired) {
+            used[i] = 1;
+            reals.push_back(v[i].real());
+        }
+    }
+}
+
+} // namespace
+
+Result<StateSpaceResult> zp2ss_cascade(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, Allocator* alloc) {
+    if (!keel::is_finite(k) || z.size() > p.size()) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize np = p.size();
+    if (np == 0) {
+        return StateSpaceResult{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc), k, 0};
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<f64> p_reals(salloc);
+    Array<c64> p_pairs(salloc);
+    Array<f64> z_reals(salloc);
+    Array<c64> z_pairs(salloc);
+    split_roots(p, p_reals, p_pairs, salloc);
+    split_roots(z, z_reals, z_pairs, salloc);
+
+    Array<f64> a_sys(salloc);
+    Array<f64> b_sys(salloc);
+    Array<f64> c_sys(salloc);
+    f64 d_sys = 1.0;
+    usize ord_sys = 0;
+
+    if ((p_reals.size() & 1u) != 0) {
+        const f64 pr = p_reals.back();
+        p_reals.pop_back();
+        const f64 a1[1] = {pr};
+        const f64 b1[1] = {1.0};
+        if ((z_reals.size() & 1u) != 0) {
+            const f64 zr = z_reals.back();
+            z_reals.pop_back();
+            const f64 c1[1] = {pr - zr};
+            cascade_append(a_sys, b_sys, c_sys, d_sys, ord_sys, a1, b1, c1, 1.0, 1, salloc);
+        } else {
+            const f64 c1[1] = {1.0};
+            cascade_append(a_sys, b_sys, c_sys, d_sys, ord_sys, a1, b1, c1, 0.0, 1, salloc);
+        }
+    }
+
+    usize p_pair_idx = 0;
+    usize z_pair_idx = 0;
+    while (p_pair_idx < p_pairs.size() || p_reals.size() >= 2) {
+        c64 p1, p2;
+        if (p_pair_idx < p_pairs.size()) {
+            p1 = p_pairs[p_pair_idx++];
+            p2 = keel::conj(p1);
+        } else {
+            p2 = c64(p_reals.back(), 0.0);
+            p_reals.pop_back();
+            p1 = c64(p_reals.back(), 0.0);
+            p_reals.pop_back();
+        }
+        const f64 a1 = -(p1 + p2).real();
+        const f64 a2 = (p1 * p2).real();
+
+        f64 b0 = 0.0, b1 = 0.0, b2 = 1.0;
+        if (z_pair_idx < z_pairs.size()) {
+            const c64 z1 = z_pairs[z_pair_idx++];
+            const c64 z2 = keel::conj(z1);
+            b0 = 1.0;
+            b1 = -(z1 + z2).real();
+            b2 = (z1 * z2).real();
+        } else if (z_reals.size() >= 2) {
+            const f64 z2 = z_reals.back();
+            z_reals.pop_back();
+            const f64 z1 = z_reals.back();
+            z_reals.pop_back();
+            b0 = 1.0;
+            b1 = -(z1 + z2);
+            b2 = z1 * z2;
+        } else if (z_reals.size() == 1) {
+            const f64 z1 = z_reals.back();
+            z_reals.pop_back();
+            b0 = 0.0;
+            b1 = 1.0;
+            b2 = -z1;
+        }
+
+        const f64 wn_blk = (a2 > 0.0) ? keel::sqrt(a2) : 1.0;
+        const f64 a2_blk[4] = {-a1, wn_blk, -a2 / wn_blk, 0.0};
+        const f64 b2_blk[2] = {1.0, 0.0};
+        const f64 c2_blk[2] = {b1 - b0 * a1, (b2 - b0 * a2) / wn_blk};
+        cascade_append(a_sys, b_sys, c_sys, d_sys, ord_sys, a2_blk, b2_blk, c2_blk, b0, 2, salloc);
+    }
+
+    Array<f64> a_out(ord_sys * ord_sys, 0.0, alloc);
+    Array<f64> b_out(ord_sys, 0.0, alloc);
+    Array<f64> c_out(ord_sys, 0.0, alloc);
+    for (usize i = 0; i < ord_sys * ord_sys; ++i) a_out[i] = a_sys[i];
+    for (usize i = 0; i < ord_sys; ++i) {
+        b_out[i] = b_sys[i];
+        c_out[i] = c_sys[i] * k;
+    }
+    return StateSpaceResult{keel::move(a_out), keel::move(b_out), keel::move(c_out), d_sys * k, ord_sys};
+}
+
+Result<StateSpaceResult> lp2lp_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
+                                  f64 wo, Allocator* alloc) {
+    const usize n = a.rows();
+    if (a.cols() != n || b.size() != n || c.size() != n || !keel::is_finite(wo) || !(wo > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    Array<f64> ao(n * n, 0.0, alloc);
+    Array<f64> bo(n, 0.0, alloc);
+    Array<f64> co(n, 0.0, alloc);
+    for (usize col = 0; col < n; ++col) {
+        for (usize row = 0; row < n; ++row) {
+            ao[row + col * n] = wo * a(row, col);
+        }
+    }
+    for (usize i = 0; i < n; ++i) {
+        bo[i] = wo * b[i];
+        co[i] = c[i];
+    }
+    return StateSpaceResult{keel::move(ao), keel::move(bo), keel::move(co), d, n};
+}
+
+Result<StateSpaceResult> lp2hp_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
+                                  f64 wo, Allocator* alloc) {
+    const usize n = a.rows();
+    if (a.cols() != n || b.size() != n || c.size() != n || !keel::is_finite(wo) || !(wo > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    Array<f64> a_inv(n * n, 0.0, salloc);
+    if (!invert_matrix_cm(a, a_inv.as_mut_ref(), salloc)) {
+        return ErrorCode::InvalidArgument;
+    }
+    Array<f64> ao(n * n, 0.0, alloc);
+    Array<f64> bo(n, 0.0, alloc);
+    Array<f64> co(n, 0.0, alloc);
+    for (usize i = 0; i < n * n; ++i) ao[i] = wo * a_inv[i];
+
+    f64 c_ainv_b = 0.0;
+    for (usize r = 0; r < n; ++r) {
+        f64 ainv_b = 0.0;
+        f64 c_ainv = 0.0;
+        for (usize col = 0; col < n; ++col) {
+            ainv_b += a_inv[r + col * n] * b[col];
+            c_ainv += c[col] * a_inv[col + r * n];
+        }
+        bo[r] = -wo * ainv_b;
+        co[r] = c_ainv;
+        c_ainv_b += c[r] * ainv_b;
+    }
+    return StateSpaceResult{keel::move(ao), keel::move(bo), keel::move(co), d - c_ainv_b, n};
+}
+
+Result<StateSpaceResult> lp2bp_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
+                                  f64 wo, f64 bw, Allocator* alloc) {
+    const usize n = a.rows();
+    if (a.cols() != n || b.size() != n || c.size() != n || !keel::is_finite(wo) || !(wo > 0.0) ||
+        !keel::is_finite(bw) || !(bw > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize m = 2 * n;
+    Array<f64> ao(m * m, 0.0, alloc);
+    Array<f64> bo(m, 0.0, alloc);
+    Array<f64> co(m, 0.0, alloc);
+    for (usize col = 0; col < n; ++col) {
+        for (usize row = 0; row < n; ++row) {
+            ao[row + col * m] = bw * a(row, col);
+        }
+        ao[(n + col) + col * m] = -wo;
+        ao[col + (n + col) * m] = wo;
+        bo[col] = bw * b[col];
+        co[col] = c[col];
+    }
+    return StateSpaceResult{keel::move(ao), keel::move(bo), keel::move(co), d, m};
+}
+
+Result<StateSpaceResult> lp2bs_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
+                                  f64 wo, f64 bw, Allocator* alloc) {
+    const usize n = a.rows();
+    if (a.cols() != n || b.size() != n || c.size() != n || !keel::is_finite(wo) || !(wo > 0.0) ||
+        !keel::is_finite(bw) || !(bw > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    Array<f64> a_inv(n * n, 0.0, salloc);
+    if (!invert_matrix_cm(a, a_inv.as_mut_ref(), salloc)) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    const usize m = 2 * n;
+    Array<f64> ao(m * m, 0.0, alloc);
+    Array<f64> bo(m, 0.0, alloc);
+    Array<f64> co(m, 0.0, alloc);
+    f64 c_ainv_b = 0.0;
+    for (usize col = 0; col < n; ++col) {
+        for (usize row = 0; row < n; ++row) {
+            ao[row + col * m] = bw * a_inv[row + col * n];
+        }
+        ao[(n + col) + col * m] = -wo;
+        ao[col + (n + col) * m] = wo;
+    }
+    for (usize r = 0; r < n; ++r) {
+        f64 ainv_b = 0.0;
+        f64 c_ainv = 0.0;
+        for (usize col = 0; col < n; ++col) {
+            ainv_b += a_inv[r + col * n] * b[col];
+            c_ainv += c[col] * a_inv[col + r * n];
+        }
+        bo[r] = -bw * ainv_b;
+        co[r] = c_ainv;
+        c_ainv_b += c[r] * ainv_b;
+    }
+    return StateSpaceResult{keel::move(ao), keel::move(bo), keel::move(co), d - c_ainv_b, m};
+}
+
+Result<StateSpaceResult> bilinear_ss(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
+                                     f64 fs, f64 fp, Allocator* alloc) {
+    const usize n = a.rows();
+    if (a.cols() != n || b.size() != n || c.size() != n || !keel::is_finite(fs) || !(fs > 0.0) ||
+        !keel::is_finite(fp) || fp < 0.0 || fp >= 0.5 * fs) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (n == 0) {
+        return StateSpaceResult{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc), d, 0};
+    }
+
+    f64 t = 1.0 / fs;
+    if (fp > 0.0) {
+        const f64 wp = kTau * fp;
+        t = 2.0 * keel::tan(0.5 * wp / fs) / wp;
+    }
+    const f64 r = keel::sqrt(t);
+    const f64 ht = 0.5 * t;
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<f64> t2(n * n, 0.0, salloc);
+    Array<f64> t2t(n * n, 0.0, salloc);
+    Array<f64> rhs1(n * (n + 1), 0.0, salloc);
+    for (usize col = 0; col < n; ++col) {
+        for (usize row = 0; row < n; ++row) {
+            const f64 a_rc = a(row, col);
+            const f64 eye = (row == col) ? 1.0 : 0.0;
+            const f64 v2 = eye - ht * a_rc;
+            t2[row + col * n] = v2;
+            t2t[col + row * n] = v2;
+            rhs1[row + col * n] = eye + ht * a_rc;
+        }
+        rhs1[col + n * n] = b[col];
+    }
+    if (!solve_linear_cm(n, n + 1, t2.as_mut_ref(), rhs1.as_mut_ref())) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    Array<f64> rhs2(n, 0.0, salloc);
+    for (usize i = 0; i < n; ++i) rhs2[i] = c[i];
+    if (!solve_linear_cm(n, 1, t2t.as_mut_ref(), rhs2.as_mut_ref())) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    Array<f64> ad(n * n, 0.0, alloc);
+    Array<f64> bd(n, 0.0, alloc);
+    Array<f64> cd(n, 0.0, alloc);
+    f64 dd = d;
+    for (usize i = 0; i < n * n; ++i) ad[i] = rhs1[i];
+    f64 c_t2inv_b = 0.0;
+    for (usize i = 0; i < n; ++i) {
+        bd[i] = r * rhs1[i + n * n];
+        cd[i] = r * rhs2[i];
+        c_t2inv_b += rhs2[i] * b[i];
+    }
+    dd += ht * c_t2inv_b;
+    return StateSpaceResult{keel::move(ad), keel::move(bd), keel::move(cd), dd, n};
+}
+
+namespace {
+
+Result<StateSpaceResult> finish_iir_ss(const ZpkResult& proto, ArrayRef<f64> wn, FilterType ftype,
+                                       bool analog, Allocator* alloc) {
+    const bool is_band = (ftype == FilterType::Bandpass || ftype == FilterType::Bandstop);
+    if (is_band ? (wn.size() != 2) : (wn.size() != 1)) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0; i < wn.size(); ++i) {
+        if (!keel::is_finite(wn[i]) || !(wn[i] > 0.0) || (!analog && !(wn[i] < 1.0))) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    if (is_band && !(wn[0] < wn[1])) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    constexpr f64 kFs = 2.0;
+    f64 u[2] = {0.0, 0.0};
+    for (usize i = 0; i < wn.size(); ++i) {
+        u[i] = analog ? wn[i] : (2.0 * kFs * keel::tan(0.5 * kPi * wn[i]));
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    KEEL_TRY_ASSIGN(const StateSpaceResult base,
+                    zp2ss_cascade(proto.z.as_ref(), proto.p.as_ref(), proto.k, salloc));
+
+    Allocator* xalloc = analog ? alloc : salloc;
+    Result<StateSpaceResult> xform = ErrorCode::InvalidArgument;
+    if (ftype == FilterType::Lowpass) {
+        xform = lp2lp_ss(base.a_view(), base.b.as_ref(), base.c.as_ref(), base.d, u[0], xalloc);
+    } else if (ftype == FilterType::Highpass) {
+        xform = lp2hp_ss(base.a_view(), base.b.as_ref(), base.c.as_ref(), base.d, u[0], xalloc);
+    } else {
+        const f64 wo = keel::sqrt(u[0] * u[1]);
+        const f64 bw = u[1] - u[0];
+        if (ftype == FilterType::Bandpass) {
+            xform = lp2bp_ss(base.a_view(), base.b.as_ref(), base.c.as_ref(), base.d, wo, bw, xalloc);
+        } else {
+            xform = lp2bs_ss(base.a_view(), base.b.as_ref(), base.c.as_ref(), base.d, wo, bw, xalloc);
+        }
+    }
+    if (!xform.is_ok()) return xform.error();
+    if (analog) return xform;
+    const StateSpaceResult& xs = xform.value();
+    return bilinear_ss(xs.a_view(), xs.b.as_ref(), xs.c.as_ref(), xs.d, kFs, 0.0, alloc);
+}
+
+} // namespace
+
+Result<StateSpaceResult> butter_ss(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                                   Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, buttap(n, scratch.allocator()));
+    return finish_iir_ss(proto, wn, ftype, analog, alloc);
+}
+
+Result<StateSpaceResult> cheby1_ss(i32 n, f64 rp_db, ArrayRef<f64> wn, FilterType ftype,
+                                   bool analog, Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, cheb1ap(n, rp_db, scratch.allocator()));
+    return finish_iir_ss(proto, wn, ftype, analog, alloc);
+}
+
+Result<StateSpaceResult> cheby2_ss(i32 n, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                                   bool analog, Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, cheb2ap(n, rs_db, scratch.allocator()));
+    return finish_iir_ss(proto, wn, ftype, analog, alloc);
+}
+
+Result<StateSpaceResult> ellip_ss(i32 n, f64 rp_db, f64 rs_db, ArrayRef<f64> wn, FilterType ftype,
+                                  bool analog, Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, ellipap(n, rp_db, rs_db, scratch.allocator()));
+    return finish_iir_ss(proto, wn, ftype, analog, alloc);
+}
+
+Result<StateSpaceResult> besself_ss(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
+                                    BesselNorm norm, Allocator* alloc) {
+    if (n <= 0) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    KEEL_TRY_ASSIGN(const ZpkResult proto, besselap(n, norm, scratch.allocator()));
+    return finish_iir_ss(proto, wn, ftype, analog, alloc);
 }
 
 } // namespace stem::signal
