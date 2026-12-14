@@ -541,72 +541,200 @@ void jacobi_eig_sym(Array<f64>& a, Array<f64>& v, usize d) noexcept {
     }
 }
 
-Error pseudospectrum_impl(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, bool eig_weight,
-                          MutArrayRef<f64> p_out, MutArrayRef<f64> f_out, Allocator* alloc) {
-    if (x.empty() || !keel::is_finite(fs) || !(fs > 0.0)) {
+void jacobi_eig_herm(Array<c64>& a, Array<c64>& v, usize d) noexcept {
+    for (usize i = 0; i < d * d; ++i) v[i] = c64(0.0, 0.0);
+    for (usize i = 0; i < d; ++i) v[i * d + i] = c64(1.0, 0.0);
+    for (i32 sweep = 0; sweep < 80; ++sweep) {
+        f64 off = 0.0;
+        for (usize p = 0; p < d; ++p) {
+            for (usize q = p + 1; q < d; ++q) {
+                off += keel::norm(a[p * d + q]);
+            }
+        }
+        if (off < 1e-24) break;
+        for (usize p = 0; p + 1 < d; ++p) {
+            for (usize q = p + 1; q < d; ++q) {
+                const c64 apq = a[p * d + q];
+                const f64 mag = keel::abs(apq);
+                if (mag < 1e-300) continue;
+                const c64 e = apq / mag;
+                const c64 e_conj = keel::conj(e);
+                const f64 app = a[p * d + p].real();
+                const f64 aqq = a[q * d + q].real();
+                const f64 theta = (aqq - app) / (2.0 * mag);
+                const f64 sgn = (theta >= 0.0) ? 1.0 : -1.0;
+                const f64 t = (theta == 0.0)
+                                  ? 1.0
+                                  : (sgn / (keel::abs(theta) + keel::sqrt(theta * theta + 1.0)));
+                const f64 c = 1.0 / keel::sqrt(t * t + 1.0);
+                const f64 s = t * c;
+                a[p * d + p] = c64(app - t * mag, 0.0);
+                a[q * d + q] = c64(aqq + t * mag, 0.0);
+                a[p * d + q] = c64(0.0, 0.0);
+                a[q * d + p] = c64(0.0, 0.0);
+                for (usize r = 0; r < d; ++r) {
+                    if (r == p || r == q) continue;
+                    const c64 arp = a[r * d + p];
+                    const c64 arq = a[r * d + q];
+                    const c64 np = c * arp - (s * e_conj) * arq;
+                    const c64 nq = (s * e) * arp + c * arq;
+                    a[r * d + p] = np;
+                    a[p * d + r] = keel::conj(np);
+                    a[r * d + q] = nq;
+                    a[q * d + r] = keel::conj(nq);
+                }
+                for (usize r = 0; r < d; ++r) {
+                    const c64 vrp = v[r * d + p];
+                    const c64 vrq = v[r * d + q];
+                    v[r * d + p] = c * vrp - (s * e_conj) * vrq;
+                    v[r * d + q] = (s * e) * vrp + c * vrq;
+                }
+            }
+        }
+    }
+}
+
+template <typename VecT>
+Error eval_pseudospectrum_grid(usize um, const VecT& v_mat, ArrayRef<f64> lam, i32 p, i32 nfft,
+                               f64 fs, bool eig_weight, StftRange range, MutArrayRef<f64> p_out,
+                               MutArrayRef<f64> f_out, Allocator* alloc) {
+    if (um <= as<usize>(p)) {
         return ErrorCode::InvalidArgument;
     }
-    if (p < 1) p = 1;
-    if (nfft < 2) nfft = 256;
-    const usize nf = as<usize>(nfft / 2 + 1);
+    const usize un = as<usize>(nfft);
+    const usize nf = (range == StftRange::OneSided) ? (un / 2u + 1u) : un;
     if (p_out.size() < nf || (!f_out.empty() && f_out.size() < nf)) {
         return ErrorCode::InvalidArgument;
     }
 
-    const i32 m = 2 * p;
-    const usize um = as<usize>(m);
-    const usize rows = x.size() + as<usize>(m - 1);
     ArenaTemp scratch = keel::get_scratch(alloc);
-    Array<f64> xc(rows * um, 0.0, scratch.allocator());
-    KEEL_TRY(corrmtx(x, m - 1, MutMatRef<f64>(xc.as_mut_ref(), rows, um)));
-
-    Array<f64> r_mat(um * um, 0.0, scratch.allocator());
-    for (usize i = 0; i < um; ++i) {
-        for (usize j = 0; j < um; ++j) {
-            f64 s = 0.0;
-            for (usize r = 0; r < rows; ++r) {
-                s += xc[i * rows + r] * xc[j * rows + r];
-            }
-            r_mat[i * um + j] = s;
-        }
-    }
-
-    Array<f64> v_mat(um * um, 0.0, scratch.allocator());
-    jacobi_eig_sym(r_mat, v_mat, um);
-    Array<f64> lam(um, 0.0, scratch.allocator());
-    for (usize i = 0; i < um; ++i) lam[i] = r_mat[i * um + i];
-
     Array<usize> ord(um, usize{0}, scratch.allocator());
     for (usize i = 0; i < um; ++i) ord[i] = i;
     keel::sort(ord, [&lam](usize a, usize b) noexcept { return lam[a] < lam[b]; });
     const usize n_noise = um - as<usize>(p);
 
-    const f64 inv_nfft = 1.0 / as<f64>(nfft);
-    for (usize k = 0; k < nf; ++k) {
+    Array<f64> p_two(un, 0.0, scratch.allocator());
+    const f64 inv_nfft = 1.0 / as<f64>(un);
+    for (usize k = 0; k < un; ++k) {
         const f64 w = kTau * as<f64>(k) * inv_nfft;
         f64 sum = 0.0;
         for (usize t = 0; t < n_noise; ++t) {
             const usize col = ord[t];
-            f64 re = 0.0;
-            f64 im = 0.0;
+            c64 dot(0.0, 0.0);
             for (usize idx = 0; idx < um; ++idx) {
-                const f64 vv = v_mat[idx * um + col];
-                const f64 ang = w * as<f64>(idx);
-                re += vv * keel::cos(ang);
-                im += vv * keel::sin(ang);
+                const auto vv = v_mat[idx * um + col];
+                dot += vv * keel::polar(1.0, -w * as<f64>(idx));
             }
-            f64 proj = re * re + im * im;
+            f64 proj = keel::norm(dot);
             if (eig_weight) {
                 proj /= (lam[col] > 1e-300) ? lam[col] : 1e-300;
             }
             sum += proj;
         }
-        p_out[k] = (sum > 0.0) ? (1.0 / sum) : Limits<f64>::infinity();
-        if (!f_out.empty()) {
-            f_out[k] = fs * as<f64>(k) * inv_nfft;
+        p_two[k] = (sum > 0.0) ? (1.0 / sum) : Limits<f64>::infinity();
+    }
+
+    if (range == StftRange::Centered) {
+        const usize neg_cnt = ((un % 2u) == 0u) ? (un / 2u - 1u) : (un / 2u);
+        const usize c_shift = un - neg_cnt;
+        for (usize r = 0; r < un; ++r) {
+            p_out[r] = p_two[(r + c_shift) % un];
+            if (!f_out.empty()) {
+                f_out[r] = fs * as<f64>(as<i64>(r) - as<i64>(neg_cnt)) * inv_nfft;
+            }
+        }
+    } else {
+        for (usize k = 0; k < nf; ++k) {
+            p_out[k] = p_two[k];
+            if (!f_out.empty()) {
+                f_out[k] = fs * as<f64>(k) * inv_nfft;
+            }
         }
     }
     return Error::ok();
+}
+
+Error pseudospectrum_corr_real(MatRef<f64> r_in, i32 p, i32 nfft, f64 fs, bool eig_weight,
+                               StftRange range, MutArrayRef<f64> p_out, MutArrayRef<f64> f_out,
+                               Allocator* alloc) {
+    const usize um = r_in.rows();
+    if (um == 0 || r_in.cols() != um || p < 1 || um <= as<usize>(p) || nfft < 2 ||
+        !keel::is_finite(fs) || !(fs > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> r_mat(um * um, 0.0, scratch.allocator());
+    const f64* rd = r_in.data();
+    for (usize i = 0; i < um; ++i) {
+        for (usize j = 0; j < um; ++j) {
+            r_mat[i * um + j] = 0.5 * (rd[j * um + i] + rd[i * um + j]);
+        }
+    }
+    Array<f64> v_mat(um * um, 0.0, scratch.allocator());
+    jacobi_eig_sym(r_mat, v_mat, um);
+    Array<f64> lam(um, 0.0, scratch.allocator());
+    for (usize i = 0; i < um; ++i) lam[i] = r_mat[i * um + i];
+    return eval_pseudospectrum_grid(um, v_mat, lam.as_ref(), p, nfft, fs, eig_weight, range,
+                                    p_out, f_out, scratch.allocator());
+}
+
+Error pseudospectrum_corr_cplx(MatRef<c64> r_in, i32 p, i32 nfft, f64 fs, bool eig_weight,
+                               StftRange range, MutArrayRef<f64> p_out, MutArrayRef<f64> f_out,
+                               Allocator* alloc) {
+    const usize um = r_in.rows();
+    if (um == 0 || r_in.cols() != um || p < 1 || um <= as<usize>(p) || nfft < 2 ||
+        !keel::is_finite(fs) || !(fs > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> r_mat(um * um, c64(0.0, 0.0), scratch.allocator());
+    const c64* rd = r_in.data();
+    for (usize i = 0; i < um; ++i) {
+        for (usize j = 0; j < um; ++j) {
+            r_mat[i * um + j] = 0.5 * (rd[j * um + i] + keel::conj(rd[i * um + j]));
+        }
+    }
+    Array<c64> v_mat(um * um, c64(0.0, 0.0), scratch.allocator());
+    jacobi_eig_herm(r_mat, v_mat, um);
+    Array<f64> lam(um, 0.0, scratch.allocator());
+    for (usize i = 0; i < um; ++i) lam[i] = r_mat[i * um + i].real();
+    return eval_pseudospectrum_grid(um, v_mat, lam.as_ref(), p, nfft, fs, eig_weight, range,
+                                    p_out, f_out, scratch.allocator());
+}
+
+Error pseudospectrum_impl(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, bool eig_weight,
+                          StftRange range, MutArrayRef<f64> p_out, MutArrayRef<f64> f_out,
+                          Allocator* alloc) {
+    if (x.empty() || p < 1 || !keel::is_finite(fs) || !(fs > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (nfft < 2) nfft = 256;
+    const i32 m = 2 * p;
+    const usize um = as<usize>(m);
+    if (x.size() < um) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize rows = x.size() - um + 1u;
+    const f64 inv_rows = 1.0 / as<f64>(rows);
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> r_mat(um * um, 0.0, scratch.allocator());
+    for (usize i = 0; i < um; ++i) {
+        for (usize j = i; j < um; ++j) {
+            f64 s = 0.0;
+            for (usize r = 0; r < rows; ++r) {
+                s += x[um - 1u + r - i] * x[um - 1u + r - j];
+            }
+            const f64 v = s * inv_rows;
+            r_mat[i * um + j] = v;
+            r_mat[j * um + i] = v;
+        }
+    }
+    Array<f64> v_mat(um * um, 0.0, scratch.allocator());
+    jacobi_eig_sym(r_mat, v_mat, um);
+    Array<f64> lam(um, 0.0, scratch.allocator());
+    for (usize i = 0; i < um; ++i) lam[i] = r_mat[i * um + i];
+    return eval_pseudospectrum_grid(um, v_mat, lam.as_ref(), p, nfft, fs, eig_weight, range,
+                                    p_out, f_out, scratch.allocator());
 }
 
 template <typename T, typename ResT>
@@ -1458,12 +1586,48 @@ Result<TfComplexResult> invfreqz_complex(ArrayRef<c64> h, ArrayRef<f64> w, i32 n
 
 Error pmusic(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
              MutArrayRef<f64> f_out, Allocator* alloc) {
-    return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/false, p_out, f_out, alloc);
+    return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/false, StftRange::OneSided, p_out,
+                               f_out, alloc);
 }
 
 Error peig(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
            MutArrayRef<f64> f_out, Allocator* alloc) {
-    return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/true, p_out, f_out, alloc);
+    return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/true, StftRange::OneSided, p_out,
+                               f_out, alloc);
+}
+
+Error pmusic_ext(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, StftRange range, MutArrayRef<f64> p_out,
+                 MutArrayRef<f64> f_out, Allocator* alloc) {
+    return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/false, range, p_out, f_out, alloc);
+}
+
+Error pmusic_corr(MatRef<f64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                  MutArrayRef<f64> p_out, MutArrayRef<f64> f_out, Allocator* alloc) {
+    return pseudospectrum_corr_real(r_mat, p, nfft, fs, /*eig_weight=*/false, range, p_out, f_out,
+                                    alloc);
+}
+
+Error pmusic_corr(MatRef<c64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                  MutArrayRef<f64> p_out, MutArrayRef<f64> f_out, Allocator* alloc) {
+    return pseudospectrum_corr_cplx(r_mat, p, nfft, fs, /*eig_weight=*/false, range, p_out, f_out,
+                                    alloc);
+}
+
+Error peig_ext(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, StftRange range, MutArrayRef<f64> p_out,
+               MutArrayRef<f64> f_out, Allocator* alloc) {
+    return pseudospectrum_impl(x, p, nfft, fs, /*eig_weight=*/true, range, p_out, f_out, alloc);
+}
+
+Error peig_corr(MatRef<f64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                MutArrayRef<f64> p_out, MutArrayRef<f64> f_out, Allocator* alloc) {
+    return pseudospectrum_corr_real(r_mat, p, nfft, fs, /*eig_weight=*/true, range, p_out, f_out,
+                                    alloc);
+}
+
+Error peig_corr(MatRef<c64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                MutArrayRef<f64> p_out, MutArrayRef<f64> f_out, Allocator* alloc) {
+    return pseudospectrum_corr_cplx(r_mat, p, nfft, fs, /*eig_weight=*/true, range, p_out, f_out,
+                                    alloc);
 }
 
 } // namespace stem::signal

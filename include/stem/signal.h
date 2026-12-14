@@ -472,6 +472,35 @@ struct PeakResult {
 // Spectral Estimation & Time-Frequency Analysis
 // ============================================================================
 
+// Spectral range & scaling modes for periodogram/Welch/cross-spectral estimation.
+enum class PsdSpectrumType : u8 {
+    Psd = 0,
+    Power = 1,
+};
+
+enum class WelchEstMode : u8 {
+    Mean = 0,
+    MaxHold = 1,
+    MinHold = 2,
+};
+
+enum class TfEstimator : u8 {
+    H1 = 0,
+    H2 = 1,
+};
+
+struct PeriodogramOptions {
+    StftRange range = StftRange::OneSided;
+    PsdSpectrumType spectrum_type = PsdSpectrumType::Psd;
+    bool reassigned = false;
+};
+
+struct WelchOptions {
+    StftRange range = StftRange::OneSided;
+    PsdSpectrumType spectrum_type = PsdSpectrumType::Psd;
+    WelchEstMode mode = WelchEstMode::Mean;
+};
+
 // Periodogram PSD estimate. If `window` is empty, uses rectangular window.
 // Real: one-sided (`nfft / 2 + 1` bins); complex: two-sided (`nfft` bins).
 [[nodiscard]] Error periodogram(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 fs,
@@ -480,6 +509,16 @@ struct PeakResult {
 [[nodiscard]] Error periodogram(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, f64 fs,
                                 MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error periodogram_ext(ArrayRef<f64> x, ArrayRef<f64> window, usize nfft, f64 fs,
+                                    const PeriodogramOptions& opts, MutArrayRef<f64> pxx_out,
+                                    MutArrayRef<f64> freq_out,
+                                    MutArrayRef<f64> pxx_unreassigned_out = {},
+                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error periodogram_ext(ArrayRef<c64> x, ArrayRef<f64> window, usize nfft, f64 fs,
+                                    const PeriodogramOptions& opts, MutArrayRef<f64> pxx_out,
+                                    MutArrayRef<f64> freq_out,
+                                    MutArrayRef<f64> pxx_unreassigned_out = {},
+                                    Allocator* alloc = nullptr);
 
 // Welch overlapped-segment PSD estimate (requires non-empty `window`, `noverlap < window.size()`).
 [[nodiscard]] Error pwelch(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
@@ -488,6 +527,22 @@ struct PeakResult {
 [[nodiscard]] Error pwelch(ArrayRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
                            f64 fs, MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
                            Allocator* alloc = nullptr);
+[[nodiscard]] Error pwelch_cols(MatRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
+                                f64 fs, const WelchOptions& opts, MutMatRef<f64> pxx_out,
+                                MutArrayRef<f64> freq_out, usize* n_segments_out = nullptr,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error pwelch_cols(MatRef<c64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
+                                f64 fs, const WelchOptions& opts, MutMatRef<f64> pxx_out,
+                                MutArrayRef<f64> freq_out, usize* n_segments_out = nullptr,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error pwelch_fvec(MatRef<f64> x, ArrayRef<f64> window, usize noverlap,
+                                ArrayRef<f64> fvec, f64 fs, const WelchOptions& opts,
+                                MutMatRef<f64> pxx_out, usize* n_segments_out = nullptr,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error pwelch_fvec(MatRef<c64> x, ArrayRef<f64> window, usize noverlap,
+                                ArrayRef<f64> fvec, f64 fs, const WelchOptions& opts,
+                                MutMatRef<f64> pxx_out, usize* n_segments_out = nullptr,
+                                Allocator* alloc = nullptr);
 
 // Cross-spectral Welch estimators (real inputs of equal length; one-sided `nfft / 2 + 1` bins).
 [[nodiscard]] Error cpsd(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window, usize noverlap,
@@ -499,12 +554,36 @@ struct PeakResult {
 [[nodiscard]] Error tfestimate(ArrayRef<f64> x, ArrayRef<f64> y, ArrayRef<f64> window,
                                usize noverlap, usize nfft, f64 fs, MutArrayRef<c64> txy_out,
                                MutArrayRef<f64> freq_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error cpsd_ext(MatRef<f64> x, MatRef<f64> y, ArrayRef<f64> window, usize noverlap,
+                             usize nfft, f64 fs, StftRange range, bool mimo,
+                             MutArrayRef<c64> pxy_out, MutArrayRef<f64> freq_out,
+                             Allocator* alloc = nullptr);
+[[nodiscard]] Error mscohere_ext(MatRef<f64> x, MatRef<f64> y, ArrayRef<f64> window,
+                                 usize noverlap, usize nfft, f64 fs, StftRange range, bool mimo,
+                                 MutMatRef<f64> cxy_out, MutArrayRef<f64> freq_out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error tfestimate_ext(MatRef<f64> x, MatRef<f64> y, ArrayRef<f64> window,
+                                   usize noverlap, usize nfft, f64 fs, StftRange range,
+                                   TfEstimator est, MutMatRef<c64> txy_out,
+                                   MutArrayRef<f64> freq_out, Allocator* alloc = nullptr);
 
 // Parametric AR PSD estimators: Yule-Walker (`pyulear`) and Burg (`pburg`).
 [[nodiscard]] Error pyulear(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> pxx_out,
                             MutArrayRef<f64> freq_out, Allocator* alloc = nullptr);
 [[nodiscard]] Error pburg(ArrayRef<f64> x, usize order, usize nfft, MutArrayRef<f64> pxx_out,
                           MutArrayRef<f64> freq_out, Allocator* alloc = nullptr);
+[[nodiscard]] Error pyulear_ext(ArrayRef<f64> x, usize order, usize nfft, f64 fs, StftRange range,
+                                MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error pyulear_ext(ArrayRef<c64> x, usize order, usize nfft, f64 fs, StftRange range,
+                                MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error pburg_ext(ArrayRef<f64> x, usize order, usize nfft, f64 fs, StftRange range,
+                              MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
+                              Allocator* alloc = nullptr);
+[[nodiscard]] Error pburg_ext(ArrayRef<c64> x, usize order, usize nfft, f64 fs, StftRange range,
+                              MutArrayRef<f64> pxx_out, MutArrayRef<f64> freq_out,
+                              Allocator* alloc = nullptr);
 
 // One-sided STFT spectrogram (`s` is `(nfft/2+1) x n_segments`, column-major).
 [[nodiscard]] Error spectrogram(ArrayRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
@@ -1473,11 +1552,29 @@ enum class CorrmtxMethod : u8 {
                                                         i32 na, ArrayRef<f64> wt = {}, i32 iter = 0,
                                                         f64 tol = 0.01, Allocator* alloc = nullptr);
 
-// MUSIC & Eigenvector subspace pseudospectra (`p_out` & `f_out` length `nfft / 2 + 1`).
+// MUSIC & Eigenvector subspace pseudospectra (`p_out` & `f_out` length `nfft / 2 + 1` or `nfft`).
 [[nodiscard]] Error pmusic(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
                            MutArrayRef<f64> f_out = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Error peig(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
                          MutArrayRef<f64> f_out = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Error pmusic_ext(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, StftRange range,
+                               MutArrayRef<f64> p_out, MutArrayRef<f64> f_out = {},
+                               Allocator* alloc = nullptr);
+[[nodiscard]] Error pmusic_corr(MatRef<f64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                                MutArrayRef<f64> p_out, MutArrayRef<f64> f_out = {},
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error pmusic_corr(MatRef<c64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                                MutArrayRef<f64> p_out, MutArrayRef<f64> f_out = {},
+                                Allocator* alloc = nullptr);
+[[nodiscard]] Error peig_ext(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, StftRange range,
+                             MutArrayRef<f64> p_out, MutArrayRef<f64> f_out = {},
+                             Allocator* alloc = nullptr);
+[[nodiscard]] Error peig_corr(MatRef<f64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                              MutArrayRef<f64> p_out, MutArrayRef<f64> f_out = {},
+                              Allocator* alloc = nullptr);
+[[nodiscard]] Error peig_corr(MatRef<c64> r_mat, i32 p, i32 nfft, f64 fs, StftRange range,
+                              MutArrayRef<f64> p_out, MutArrayRef<f64> f_out = {},
+                              Allocator* alloc = nullptr);
 
 // ============================================================================
 // Spectral Metrics, pspectrum, Instantaneous Frequency & Vibration Analysis
@@ -1534,6 +1631,19 @@ struct RainflowCycle {
     f64 end_idx = 0.0;   // 0-based
 };
 
+enum class EnvSpectrumMethod : u8 {
+    Demod = 0,
+    Hilbert = 1,
+};
+
+struct EnvSpectrumOptions {
+    f64 fs = 0.0;
+    EnvSpectrumMethod method = EnvSpectrumMethod::Demod;
+    Optional<f64> band_lo = kNullOpt;
+    Optional<f64> band_hi = kNullOpt;
+    i32 filter_order = 50;
+};
+
 struct EnvSpectrumResult {
     Array<f64> es;
     Array<f64> f;
@@ -1542,6 +1652,20 @@ struct EnvSpectrumResult {
     explicit EnvSpectrumResult(Allocator* alloc) noexcept : es(alloc), f(alloc) {}
     EnvSpectrumResult(Array<f64> es_in, Array<f64> f_in) noexcept
         : es(keel::move(es_in)), f(keel::move(f_in)) {}
+};
+
+struct EnvSpectrumFullResult {
+    Array<f64> es;
+    Array<f64> f;
+    Array<f64> env;
+    Array<f64> t;
+
+    EnvSpectrumFullResult() noexcept = default;
+    explicit EnvSpectrumFullResult(Allocator* alloc) noexcept
+        : es(alloc), f(alloc), env(alloc), t(alloc) {}
+    EnvSpectrumFullResult(Array<f64> es_in, Array<f64> f_in, Array<f64> env_in,
+                          Array<f64> t_in) noexcept
+        : es(keel::move(es_in)), f(keel::move(f_in)), env(keel::move(env_in)), t(keel::move(t_in)) {}
 };
 
 struct TachoRpmResult {
@@ -1617,6 +1741,9 @@ struct SfdrFullResult {
 // Vibration analysis: envelope spectrum, tachometer RPM, ASTM E1049-85 rainflow, TSA.
 [[nodiscard]] Result<EnvSpectrumResult> envspectrum(ArrayRef<f64> x, f64 fs,
                                                     Allocator* alloc = nullptr);
+[[nodiscard]] Result<EnvSpectrumFullResult> envspectrum_full(ArrayRef<f64> x,
+                                                             const EnvSpectrumOptions& opts,
+                                                             Allocator* alloc = nullptr);
 [[nodiscard]] Result<TachoRpmResult> tachorpm(ArrayRef<f64> x, f64 fs,
                                               Optional<f64> threshold = kNullOpt, i32 ppr = 1,
                                               Allocator* alloc = nullptr);
@@ -1942,6 +2069,11 @@ void add_scalar(ArrayRef<f64> in, f64 offset, MutArrayRef<f64> out) noexcept;
 
 void psd_conf_interval_scale(ArrayRef<f64> pxx, f64 r1_lo, f64 r1_hi, f64 r2_lo, f64 r2_hi,
                              bool real_input, bool nfft_even, MutMatRef<f64> out) noexcept;
+void psd_conf_interval_scale_cols(MatRef<f64> pxx, f64 r1_lo, f64 r1_hi, f64 r2_lo, f64 r2_hi,
+                                  bool real_input, bool nfft_even, StftRange range,
+                                  MutMatRef<f64> out) noexcept;
+void psd_conf_interval_uniform(ArrayRef<f64> pxx, f64 lo_mult, f64 hi_mult,
+                               MutMatRef<f64> out) noexcept;
 void hann_periodic(MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error stft_batch(MatRef<f64> x, ArrayRef<f64> window, usize noverlap, usize nfft,
                                StftRange range, MutArrayRef<c64> out_3d,

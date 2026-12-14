@@ -1008,6 +1008,121 @@ Result<EnvSpectrumResult> envspectrum(ArrayRef<f64> x, f64 fs, Allocator* alloc)
     return out;
 }
 
+Result<EnvSpectrumFullResult> envspectrum_full(ArrayRef<f64> x, const EnvSpectrumOptions& opts,
+                                               Allocator* alloc) {
+    const f64 fs_eff = (opts.fs > 0.0) ? opts.fs : 1.0;
+    if (!keel::is_finite(fs_eff) || !(fs_eff > 0.0) || opts.filter_order < 1) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 f1 = opts.band_lo.value_or(0.25 * fs_eff);
+    const f64 f2 = opts.band_hi.value_or(0.375 * fs_eff);
+    if (!keel::is_finite(f1) || !keel::is_finite(f2) || f1 < 0.0 || !(f1 < f2) ||
+        f2 > 0.5 * fs_eff) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize n = x.size();
+    if (n == 0) {
+        return EnvSpectrumFullResult{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc),
+                                     Array<f64>(alloc)};
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> x0(n, 0.0, scratch.allocator());
+    f64 mean_x = 0.0;
+    for (usize i = 0; i < n; ++i) mean_x += x[i];
+    mean_x /= as<f64>(n);
+    for (usize i = 0; i < n; ++i) x0[i] = x[i] - mean_x;
+
+    Array<f64> env(n, 0.0, alloc);
+    const f64 nyq = 0.5 * fs_eff;
+    if (opts.method == EnvSpectrumMethod::Demod) {
+        const f64 fc = 0.5 * (f1 + f2);
+        const f64 bw = 0.5 * (f2 - f1);
+        const f64 wn_buf[1] = {bw / nyq};
+        const usize blen = fir1_multiband_length(opts.filter_order, 1u, true, true);
+        if (blen == 0) return ErrorCode::InvalidArgument;
+        Array<f64> b(blen, 0.0, scratch.allocator());
+        KEEL_TRY(fir1_multiband(opts.filter_order, ArrayRef<f64>(wn_buf, 1u), true, {}, true,
+                                b.as_mut_ref(), scratch.allocator()));
+        Array<c64> x_bb(n, c64(0.0, 0.0), scratch.allocator());
+        for (usize i = 0; i < n; ++i) {
+            x_bb[i] = x0[i] * keel::polar(1.0, -kTau * fc * as<f64>(i) / fs_eff);
+        }
+        const usize offset = blen / 2u;
+        for (usize i = 0; i < n; ++i) {
+            c64 acc(0.0, 0.0);
+            for (usize k = 0; k < blen; ++k) {
+                if (i + offset >= k && (i + offset - k) < n) {
+                    acc += x_bb[i + offset - k] * b[k];
+                }
+            }
+            env[i] = 2.0 * keel::abs(acc);
+        }
+    } else {
+        Array<f64> xf(n, 0.0, scratch.allocator());
+        if (f1 == 0.0 && f2 >= nyq - 1e-12 * fs_eff) {
+            for (usize i = 0; i < n; ++i) xf[i] = x0[i];
+        } else {
+            f64 wn_buf[2] = {0.0, 0.0};
+            usize wn_cnt = 1u;
+            bool first_pass = false;
+            if (f1 == 0.0) {
+                wn_buf[0] = f2 / nyq;
+                wn_cnt = 1u;
+                first_pass = true;
+            } else if (f2 >= nyq - 1e-12 * fs_eff) {
+                wn_buf[0] = f1 / nyq;
+                wn_cnt = 1u;
+                first_pass = false;
+            } else {
+                wn_buf[0] = f1 / nyq;
+                wn_buf[1] = f2 / nyq;
+                wn_cnt = 2u;
+                first_pass = false;
+            }
+            const usize blen = fir1_multiband_length(opts.filter_order, wn_cnt, first_pass, true);
+            if (blen == 0) return ErrorCode::InvalidArgument;
+            Array<f64> b(blen, 0.0, scratch.allocator());
+            KEEL_TRY(fir1_multiband(opts.filter_order, ArrayRef<f64>(wn_buf, wn_cnt), first_pass,
+                                    {}, true, b.as_mut_ref(), scratch.allocator()));
+            const usize offset = blen / 2u;
+            for (usize i = 0; i < n; ++i) {
+                f64 acc = 0.0;
+                for (usize k = 0; k < blen; ++k) {
+                    if (i + offset >= k && (i + offset - k) < n) {
+                        acc += x0[i + offset - k] * b[k];
+                    }
+                }
+                xf[i] = acc;
+            }
+        }
+        Array<c64> z_ana(n, c64(0.0, 0.0), scratch.allocator());
+        KEEL_TRY(hilbert(xf.as_ref(), z_ana.as_mut_ref(), scratch.allocator()));
+        for (usize i = 0; i < n; ++i) env[i] = keel::abs(z_ana[i]);
+    }
+
+    f64 mean_env = 0.0;
+    for (usize i = 0; i < n; ++i) mean_env += env[i];
+    mean_env /= as<f64>(n);
+    for (usize i = 0; i < n; ++i) env[i] -= mean_env;
+
+    Array<c64> z(n, c64(0.0, 0.0), scratch.allocator());
+    KEEL_TRY(keel::fft::fft_1d_real(env.as_ref(), z.as_mut_ref(), scratch.allocator()));
+    const usize n_one = n / 2u + 1u;
+    Array<f64> es(n_one, 0.0, alloc);
+    Array<f64> f(n_one, 0.0, alloc);
+    Array<f64> t(n, 0.0, alloc);
+    const f64 df = fs_eff / as<f64>(n);
+    const f64 scale = 2.0 / as<f64>(n);
+    for (usize i = 0; i < n_one; ++i) {
+        const f64 a = keel::abs(z[i]) * scale;
+        es[i] = (i == 0u || 2u * i == n) ? (0.5 * a) : a;
+        f[i] = df * as<f64>(i);
+    }
+    for (usize i = 0; i < n; ++i) t[i] = as<f64>(i) / fs_eff;
+    return EnvSpectrumFullResult{keel::move(es), keel::move(f), keel::move(env), keel::move(t)};
+}
+
 Result<TachoRpmResult> tachorpm(ArrayRef<f64> x, f64 fs, Optional<f64> threshold, i32 ppr,
                                 Allocator* alloc) {
     if (!keel::is_finite(fs) || !(fs > 0.0) || ppr <= 0) {

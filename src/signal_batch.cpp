@@ -1494,6 +1494,57 @@ void psd_conf_interval_scale(ArrayRef<f64> pxx, f64 r1_lo, f64 r1_hi, f64 r2_lo,
     }
 }
 
+void psd_conf_interval_scale_cols(MatRef<f64> pxx, f64 r1_lo, f64 r1_hi, f64 r2_lo, f64 r2_hi,
+                                  bool real_input, bool nfft_even, StftRange range,
+                                  MutMatRef<f64> out) noexcept {
+    const usize nf = keel::min(pxx.rows(), out.rows());
+    const usize n_ch = pxx.cols();
+    if (nf == 0u || n_ch == 0u || out.cols() < 2u * n_ch) {
+        return;
+    }
+    const usize neg_cnt = nfft_even ? (nf > 1u ? (nf / 2u - 1u) : 0u) : (nf / 2u);
+    const f64* in = pxx.data();
+    f64* o = out.data();
+    const usize in_rows = pxx.rows();
+    const usize out_rows = out.rows();
+    for (usize i = 0u; i < nf; ++i) {
+        bool is_dc = false;
+        bool is_nyq = false;
+        if (range == StftRange::OneSided) {
+            is_dc = (i == 0u);
+            is_nyq = nfft_even && (i + 1u == nf);
+        } else if (range == StftRange::TwoSided) {
+            is_dc = (i == 0u);
+            is_nyq = nfft_even && (i == nf / 2u);
+        } else {
+            is_dc = (i == neg_cnt);
+            is_nyq = nfft_even && (i + 1u == nf);
+        }
+        const bool one_dof = real_input && (is_dc || is_nyq);
+        const f64 mlo = one_dof ? r1_lo : r2_lo;
+        const f64 mhi = one_dof ? r1_hi : r2_hi;
+        for (usize ch = 0u; ch < n_ch; ++ch) {
+            const f64 v = in[ch * in_rows + i];
+            o[(2u * ch) * out_rows + i] = v * mlo;
+            o[(2u * ch + 1u) * out_rows + i] = v * mhi;
+        }
+    }
+}
+
+void psd_conf_interval_uniform(ArrayRef<f64> pxx, f64 lo_mult, f64 hi_mult,
+                               MutMatRef<f64> out) noexcept {
+    const usize nf = keel::min(pxx.size(), out.rows());
+    if (out.cols() < 2u) {
+        return;
+    }
+    f64* o = out.data();
+    const usize out_rows = out.rows();
+    for (usize i = 0u; i < nf; ++i) {
+        o[i] = pxx[i] * lo_mult;
+        o[out_rows + i] = pxx[i] * hi_mult;
+    }
+}
+
 void hann_periodic(MutArrayRef<f64> out) noexcept {
     const usize n = out.size();
     if (n == 0u) {
