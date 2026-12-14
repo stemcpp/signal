@@ -256,6 +256,11 @@ Array<f64> build_vandermonde(i32 order, i32 framelen, Allocator* alloc) {
 } // namespace
 
 Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> out, Allocator* alloc) {
+    return medfilt1(x, k, zeropad, /*omitnan=*/false, out, alloc);
+}
+
+Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, bool omitnan, MutArrayRef<f64> out,
+               Allocator* alloc) {
     const usize n = x.size();
     if (out.size() < n) {
         return ErrorCode::InvalidArgument;
@@ -312,16 +317,22 @@ Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> out, All
     };
 
     auto compute_median = [&]() noexcept -> f64 {
-        if (nan_count > 0) {
+        if (!omitnan && nan_count > 0) {
             return Limits<f64>::quiet_nan();
         }
         const usize m = win.size();
         if (!zeropad) {
-            if (m == 0) return 0.0;
+            if (m == 0) {
+                return omitnan ? Limits<f64>::quiet_nan() : 0.0;
+            }
             if ((m & usize{1}) != 0) return win[m / 2];
             return 0.5 * (win[m / 2 - 1] + win[m / 2]);
         }
-        const usize nz = k - m;
+        const usize nz = k - (m + nan_count);
+        const usize m_eff = m + nz;
+        if (m_eff == 0) {
+            return Limits<f64>::quiet_nan();
+        }
         const usize n_neg = keel::lower_bound(win.as_ref(), 0.0);
         const usize n_zero_win = keel::upper_bound(win.as_ref(), 0.0) - n_neg;
         const usize zeros_tot = nz + n_zero_win;
@@ -330,8 +341,8 @@ Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> out, All
             if (r < n_neg + zeros_tot) return 0.0;
             return win[r - nz];
         };
-        if ((k & usize{1}) != 0) return val_at(k / 2);
-        return 0.5 * (val_at(k / 2 - 1) + val_at(k / 2));
+        if ((m_eff & usize{1}) != 0) return val_at(m_eff / 2);
+        return 0.5 * (val_at(m_eff / 2 - 1) + val_at(m_eff / 2));
     };
 
     usize hi = keel::min(n, right_half + 1);

@@ -332,6 +332,37 @@ Error sosfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y, Allocator* 
     return Error::ok();
 }
 
+Error sosfilt_bno(MatRef<f64> sos, ArrayRef<f64> x, usize b_inner, usize sig_len, usize o_outer,
+                  MutArrayRef<f64> y, Allocator* alloc) {
+    const usize total = b_inner * sig_len * o_outer;
+    if (x.size() < total || y.size() < total) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (total == 0u || sig_len == 0u) {
+        return Error::ok();
+    }
+    if (b_inner <= 1u) {
+        return sosfilt_cols(sos, MatRef<f64>(x.slice(0u, total), sig_len, o_outer),
+                            MutMatRef<f64>(y.slice(0u, total), sig_len, o_outer), alloc);
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> in_fib(sig_len, 0.0, scratch.allocator());
+    Array<f64> out_fib(sig_len, 0.0, scratch.allocator());
+    for (usize o = 0u; o < o_outer; ++o) {
+        const usize o_base = o * sig_len * b_inner;
+        for (usize b_idx = 0u; b_idx < b_inner; ++b_idx) {
+            for (usize k = 0u; k < sig_len; ++k) {
+                in_fib[k] = x[o_base + k * b_inner + b_idx];
+            }
+            KEEL_TRY(sosfilt(sos, in_fib.as_ref(), out_fib.as_mut_ref(), scratch.allocator()));
+            for (usize k = 0u; k < sig_len; ++k) {
+                y[o_base + k * b_inner + b_idx] = out_fib[k];
+            }
+        }
+    }
+    return Error::ok();
+}
+
 Error sosfiltfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y, Allocator* alloc) {
     const usize rows = x.rows();
     const usize cols = x.cols();
@@ -612,6 +643,49 @@ Result<bool> is_stable_den(ArrayRef<f64> a, Allocator* alloc) {
     return max_root_modulus(a, scratch.allocator()) < 1.0 - 1e-9;
 }
 
+Result<bool> is_stable_sos(MatRef<f64> sos, Allocator* alloc) {
+    if (sos.empty() || sos.cols() != 6u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize l_rows = sos.rows();
+    const f64* sd = sos.data();
+    for (usize s = 0u; s < l_rows; ++s) {
+        const f64 a_sec[3] = {sd[s + 3u * l_rows], sd[s + 4u * l_rows], sd[s + 5u * l_rows]};
+        if (keel::abs(a_sec[0]) < 1e-15) {
+            return false;
+        }
+        KEEL_TRY_ASSIGN(const bool ok, is_stable_den(ArrayRef<f64>(a_sec, 3u), alloc));
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<bool> is_stable_ctf(MatRef<f64> den, Allocator* alloc) {
+    const usize k_rows = den.rows();
+    const usize q_cols = den.cols();
+    if (k_rows == 0u || q_cols == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> a_row(q_cols, 0.0, scratch.allocator());
+    const f64* dd = den.data();
+    for (usize s = 0u; s < k_rows; ++s) {
+        for (usize j = 0u; j < q_cols; ++j) {
+            a_row[j] = dd[s + j * k_rows];
+        }
+        if (keel::abs(a_row[0]) < 1e-15) {
+            return false;
+        }
+        KEEL_TRY_ASSIGN(const bool ok, is_stable_den(a_row.as_ref(), scratch.allocator()));
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Result<bool> is_minphase_tf(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     KEEL_TRY_ASSIGN(const bool stable, is_stable_den(a, alloc));
     if (!stable) {
@@ -634,7 +708,7 @@ Result<bool> is_maxphase_tf(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) 
     if (max_root_modulus(coeffs.as_ref(), scratch.allocator()) >= 1.0 - 1e-9) {
         return false;
     }
-    return is_trivial_den(a);
+    return is_stable_den(a, scratch.allocator());
 }
 
 static bool is_symmetric_slice(ArrayRef<f64> v, f64 scale, f64 tol) noexcept {
@@ -677,6 +751,74 @@ bool is_allpass_coeffs(ArrayRef<f64> b, ArrayRef<f64> a, f64 tol) noexcept {
     return true;
 }
 
+bool is_allpass_coeffs(ArrayRef<c64> b, ArrayRef<c64> a, f64 tol) noexcept {
+    usize bn = b.size();
+    while (bn > 1u && keel::abs(b[bn - 1u]) <= 1e-12) --bn;
+    usize an = a.size();
+    while (an > 1u && keel::abs(a[an - 1u]) <= 1e-12) --an;
+    if (bn == 0u || bn != an || keel::abs(b[bn - 1u]) < 1e-12) {
+        return false;
+    }
+    const c64 scale = a[0] / keel::conj(b[bn - 1u]);
+    for (usize i = 0u; i < bn; ++i) {
+        const c64 expected = scale * keel::conj(b[bn - 1u - i]);
+        if (keel::abs(a[i] - expected) > tol * (1.0 + keel::abs(a[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static usize effective_poly_order_len(ArrayRef<f64> p, f64 tol) noexcept {
+    usize n = p.size();
+    while (n > 1u && keel::abs(p[n - 1u]) <= tol) {
+        --n;
+    }
+    return n;
+}
+
+usize filtord_sos(MatRef<f64> sos, f64 tol) noexcept {
+    if (sos.empty() || sos.cols() != 6u) {
+        return 0u;
+    }
+    const usize l_rows = sos.rows();
+    const f64* sd = sos.data();
+    usize ord = 0u;
+    for (usize s = 0u; s < l_rows; ++s) {
+        const f64 bs[3] = {sd[s + 0u * l_rows], sd[s + 1u * l_rows], sd[s + 2u * l_rows]};
+        const f64 as_r[3] = {sd[s + 3u * l_rows], sd[s + 4u * l_rows], sd[s + 5u * l_rows]};
+        const usize nb = effective_poly_order_len(ArrayRef<f64>(bs, 3u), tol);
+        const usize na = effective_poly_order_len(ArrayRef<f64>(as_r, 3u), tol);
+        const usize m = keel::max(nb, na);
+        if (m > 0u) ord += m - 1u;
+    }
+    return ord;
+}
+
+usize filtord_ctf(MatRef<f64> num, MatRef<f64> den, f64 tol) noexcept {
+    const usize k_num = num.rows();
+    const usize k_den = den.rows();
+    const usize k_sec = keel::max(k_num, k_den);
+    if (k_sec == 0u || num.cols() == 0u || den.cols() == 0u) {
+        return 0u;
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(nullptr);
+    Array<f64> b_row(num.cols(), 0.0, scratch.allocator());
+    Array<f64> a_row(den.cols(), 0.0, scratch.allocator());
+    usize ord = 0u;
+    for (usize s = 0u; s < k_sec; ++s) {
+        const usize rn = keel::min(s, k_num - 1u);
+        const usize rd = keel::min(s, k_den - 1u);
+        for (usize j = 0u; j < num.cols(); ++j) b_row[j] = num.data()[rn + j * k_num];
+        for (usize j = 0u; j < den.cols(); ++j) a_row[j] = den.data()[rd + j * k_den];
+        const usize nb = effective_poly_order_len(b_row.as_ref(), tol);
+        const usize na = effective_poly_order_len(a_row.as_ref(), tol);
+        const usize m = keel::max(nb, na);
+        if (m > 0u) ord += m - 1u;
+    }
+    return ord;
+}
+
 static void extract_ctf_row(MatRef<f64> m, usize row_idx, Array<f64>& out) {
     const usize rows = m.rows();
     const usize cols = m.cols();
@@ -710,6 +852,9 @@ Result<ZpkResult> ctf2zp(MatRef<f64> num, MatRef<f64> den, ArrayRef<f64> sv, All
         if (keel::abs(a_row[0]) < 1e-15) {
             return ErrorCode::InvalidData;
         }
+        const usize q_sec = keel::max(b_row.size(), a_row.size());
+        if (b_row.size() < q_sec) b_row.resize(q_sec, 0.0);
+        if (a_row.size() < q_sec) a_row.resize(q_sec, 0.0);
         const f64 b0 = b_row[0];
         const f64 a0 = a_row[0];
         usize b_lead = 0u;
@@ -775,6 +920,43 @@ Error medfilt1_cols(MatRef<f64> x, usize k, bool zeropad, MutMatRef<f64> out, Al
     for (usize col = 0u; col < c; ++col) {
         KEEL_TRY(medfilt1(ArrayRef<f64>(src + col * r, r), k, zeropad,
                           MutArrayRef<f64>(dst + col * r, r), alloc));
+    }
+    return Error::ok();
+}
+
+Error medfilt1_bno(ArrayRef<f64> x, usize b_inner, usize sig_len, usize o_outer, usize k,
+                   bool zeropad, bool omitnan, MutArrayRef<f64> out, Allocator* alloc) {
+    const usize total = b_inner * sig_len * o_outer;
+    if (x.size() < total || out.size() < total) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (total == 0u || sig_len == 0u) {
+        return Error::ok();
+    }
+    if (b_inner <= 1u) {
+        const f64* src = x.data();
+        f64* dst = out.data();
+        for (usize o = 0u; o < o_outer; ++o) {
+            KEEL_TRY(medfilt1(ArrayRef<f64>(src + o * sig_len, sig_len), k, zeropad, omitnan,
+                              MutArrayRef<f64>(dst + o * sig_len, sig_len), alloc));
+        }
+        return Error::ok();
+    }
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> in_fib(sig_len, 0.0, scratch.allocator());
+    Array<f64> out_fib(sig_len, 0.0, scratch.allocator());
+    for (usize o = 0u; o < o_outer; ++o) {
+        const usize o_base = o * sig_len * b_inner;
+        for (usize b_idx = 0u; b_idx < b_inner; ++b_idx) {
+            for (usize i = 0u; i < sig_len; ++i) {
+                in_fib[i] = x[o_base + i * b_inner + b_idx];
+            }
+            KEEL_TRY(medfilt1(in_fib.as_ref(), k, zeropad, omitnan, out_fib.as_mut_ref(),
+                              scratch.allocator()));
+            for (usize i = 0u; i < sig_len; ++i) {
+                out[o_base + i * b_inner + b_idx] = out_fib[i];
+            }
+        }
     }
     return Error::ok();
 }
@@ -1398,11 +1580,9 @@ Result<f64> filternorm_eval(ArrayRef<c64> h_freqz, f64 pnorm) noexcept {
     }
     f64 sum = 0.0;
     for (usize k = 0u; k < n; ++k) {
-        const f64 mag2 = keel::norm(h_freqz[k]);
-        const f64 w = (k == 0u || k + 1u == n) ? 0.5 : 1.0;
-        sum += w * mag2;
+        sum += keel::norm(h_freqz[k]);
     }
-    return keel::sqrt(sum / as<f64>(n - 1u));
+    return keel::sqrt(sum / as<f64>(n));
 }
 
 Result<Array<f64>> freqs_auto_grid(ArrayRef<f64> b, ArrayRef<f64> a, i32 npts, Allocator* alloc) {

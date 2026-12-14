@@ -268,6 +268,66 @@ Error cconv(ArrayRef<f64> x, ArrayRef<f64> y, usize n, MutArrayRef<f64> out, All
     return Error::ok();
 }
 
+Error cconv(ArrayRef<c64> x, ArrayRef<c64> y, usize n, MutArrayRef<c64> out, Allocator* alloc) {
+    const usize nx = x.size();
+    const usize ny = y.size();
+    if (n == 0) {
+        n = (nx == 0 || ny == 0) ? 0 : (nx + ny - 1);
+    }
+    if (out.size() < n) return ErrorCode::InvalidArgument;
+    if (n == 0) return Error::ok();
+    for (usize k = 0; k < n; ++k) out[k] = c64(0.0, 0.0);
+
+    if (nx == 0 || ny == 0) {
+        return Error::ok();
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    if (n >= nx + ny - 1) {
+        const usize nfft = conv_next_pow2(n);
+        Array<c64> xp(nfft, c64(0.0, 0.0), scratch.allocator());
+        Array<c64> yp(nfft, c64(0.0, 0.0), scratch.allocator());
+        for (usize i = 0; i < nx; ++i) xp[i] = x[i];
+        for (usize i = 0; i < ny; ++i) yp[i] = y[i];
+        KEEL_TRY(keel::fft::fft_1d_inplace(xp.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
+        KEEL_TRY(keel::fft::fft_1d_inplace(yp.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
+        for (usize k = 0; k < nfft; ++k) xp[k] *= yp[k];
+        KEEL_TRY(keel::fft::ifft_1d_inplace(xp.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
+        for (usize k = 0; k < n; ++k) out[k] = xp[k];
+        return Error::ok();
+    }
+
+    Array<c64> xw(n, c64(0.0, 0.0), scratch.allocator());
+    Array<c64> yw(n, c64(0.0, 0.0), scratch.allocator());
+    for (usize i = 0; i < nx; ++i) xw[i % n] += x[i];
+    for (usize j = 0; j < ny; ++j) yw[j % n] += y[j];
+
+    if (n >= 64) {
+        KEEL_TRY(keel::fft::fft_1d_inplace(xw.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
+        KEEL_TRY(keel::fft::fft_1d_inplace(yw.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                           scratch.allocator()));
+        for (usize k = 0; k < n; ++k) xw[k] *= yw[k];
+        KEEL_TRY(keel::fft::ifft_1d_inplace(xw.as_mut_ref(), keel::fft::FftNormalization::Backward,
+                                            scratch.allocator()));
+        for (usize k = 0; k < n; ++k) out[k] = xw[k];
+        return Error::ok();
+    }
+
+    for (usize k = 0; k < n; ++k) {
+        c64 s(0.0, 0.0);
+        for (usize i = 0; i < n; ++i) {
+            const usize j = (k + n - i) % n;
+            s += xw[i] * yw[j];
+        }
+        out[k] = s;
+    }
+    return Error::ok();
+}
+
 Result<DeconvResult> deconv(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     const usize nb = b.size();
     const usize na = a.size();
@@ -286,6 +346,32 @@ Result<DeconvResult> deconv(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) 
     const f64 a0 = a[0];
     for (usize i = 0; i < nq; ++i) {
         const f64 qi = res.r[i] / a0;
+        res.q[i] = qi;
+        for (usize j = 0; j < na; ++j) {
+            res.r[i + j] -= qi * a[j];
+        }
+    }
+    return res;
+}
+
+Result<DeconvComplexResult> deconv(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
+    const usize nb = b.size();
+    const usize na = a.size();
+    if (na == 0 || a[0] == c64(0.0, 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    DeconvComplexResult res{Array<c64>(alloc), Array<c64>(alloc)};
+    if (na > nb) {
+        res.q = Array<c64>(1, c64(0.0, 0.0), alloc);
+        res.r = Array<c64>(b, alloc);
+        return res;
+    }
+    const usize nq = nb - na + 1;
+    res.q = Array<c64>(nq, c64(0.0, 0.0), alloc);
+    res.r = Array<c64>(b, alloc);
+    const c64 a0 = a[0];
+    for (usize i = 0; i < nq; ++i) {
+        const c64 qi = res.r[i] / a0;
         res.q[i] = qi;
         for (usize j = 0; j < na; ++j) {
             res.r[i + j] -= qi * a[j];

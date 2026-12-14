@@ -408,6 +408,8 @@ template <typename T = f64>
 // Order-k 1-D sliding median filter (even k leans left; `zeropad` folds out-of-range zeros).
 [[nodiscard]] Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, MutArrayRef<f64> out,
                              Allocator* alloc = nullptr);
+[[nodiscard]] Error medfilt1(ArrayRef<f64> x, usize k, bool zeropad, bool omitnan,
+                             MutArrayRef<f64> out, Allocator* alloc = nullptr);
 
 // Forward-backward Burg AR gap interpolation across NaN runs (`maxlen == 0` unlimited, `order == 0` AIC).
 [[nodiscard]] Error fillgaps(ArrayRef<f64> x, usize maxlen, usize order, MutArrayRef<f64> out,
@@ -723,6 +725,12 @@ struct KaiserOrdResult {
                             MutArrayRef<c32> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error upfirdn(ArrayRef<c32> x, ArrayRef<c32> h, usize p, usize q,
                             MutArrayRef<c32> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn_cols(MatRef<f64> x, MatRef<f64> h, usize p, usize q,
+                                 MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn_cols(MatRef<c64> x, MatRef<f64> h, usize p, usize q,
+                                 MutMatRef<c64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error upfirdn_cols(MatRef<c64> x, MatRef<c64> h, usize p, usize q,
+                                 MutMatRef<c64> out, Allocator* alloc = nullptr);
 
 // Overlap-add FFT FIR filtering (`nfft == 0` selects automatic power-of-2 block size).
 [[nodiscard]] Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out,
@@ -733,6 +741,10 @@ struct KaiserOrdResult {
                             Allocator* alloc = nullptr);
 [[nodiscard]] Error fftfilt(ArrayRef<c32> b, ArrayRef<c32> x, usize nfft, MutArrayRef<c32> out,
                             Allocator* alloc = nullptr);
+[[nodiscard]] Error fftfilt_cols(MatRef<f64> b, MatRef<f64> x, usize nfft, MutMatRef<f64> out,
+                                 Allocator* alloc = nullptr);
+[[nodiscard]] Error fftfilt_cols(MatRef<c64> b, MatRef<c64> x, usize nfft, MutMatRef<c64> out,
+                                 Allocator* alloc = nullptr);
 
 // ============================================================================
 // FIR Filter Design (fir1 / fir2 / firls / firpm Parks-McClellan)
@@ -790,6 +802,10 @@ enum class FirFtype : u8 {
 // Zero-phase forward-backward IIR filter (`y.size() >= x.size()`).
 [[nodiscard]] Error filtfilt(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x,
                              MutArrayRef<f64> y, Allocator* alloc = nullptr);
+[[nodiscard]] Error filtfilt_cols(ArrayRef<f64> b, ArrayRef<f64> a, MatRef<f64> x,
+                                  MutMatRef<f64> y, bool strict_len, Allocator* alloc = nullptr);
+[[nodiscard]] Error filtfilt_sos_cols(MatRef<f64> sos, ArrayRef<f64> g, MatRef<f64> x,
+                                      MutMatRef<f64> y, Allocator* alloc = nullptr);
 
 // Digital filter frequency response H(e^{j*w}) = B(e^{-j*w}) / A(e^{-j*w}).
 [[nodiscard]] Error freqz(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> w,
@@ -835,6 +851,10 @@ enum class FirFtype : u8 {
                               Allocator* alloc = nullptr);
 [[nodiscard]] Error polyscale(MatRef<c64> p, ArrayRef<c64> scale, MutMatRef<c64> out,
                               Allocator* alloc = nullptr);
+[[nodiscard]] Error polyscale_outer(ArrayRef<f64> p_col, ArrayRef<f64> scale, MutMatRef<f64> out,
+                                    Allocator* alloc = nullptr);
+[[nodiscard]] Error polyscale_outer(ArrayRef<c64> p_col, ArrayRef<c64> scale, MutMatRef<c64> out,
+                                    Allocator* alloc = nullptr);
 
 // Minimum-phase polynomial stabilization: reflects roots with |r| > 1 to 1 / conj(r).
 // Writes `a.size()` coefficients into `out` (`out.size() >= a.size()`).
@@ -912,16 +932,49 @@ struct StateSpaceResult {
     }
 };
 
+enum class SosOrder : u8 {
+    Up = 0,
+    Down,
+};
+
+enum class SosScale : u8 {
+    None = 0,
+    Inf,
+    Two,
+};
+
+struct SimoStateSpaceResult {
+    Array<f64> a; // N x N column-major
+    Array<f64> b; // N x 1
+    Array<f64> c; // M x N column-major
+    Array<f64> d; // M x 1
+    usize order = 0;
+    usize outputs = 0;
+
+    SimoStateSpaceResult() noexcept = default;
+    explicit SimoStateSpaceResult(Allocator* alloc) noexcept
+        : a(alloc), b(alloc), c(alloc), d(alloc) {}
+};
+
 [[nodiscard]] Result<SosResult> zp2sos(ArrayRef<c64> zeros, ArrayRef<c64> poles, f64 gain,
                                        bool surplus_at_origin, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> zp2sos(ArrayRef<c64> zeros, ArrayRef<c64> poles, f64 gain,
+                                       SosOrder order, SosScale scale, bool surplus_at_origin,
+                                       Allocator* alloc = nullptr);
 [[nodiscard]] Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a,
                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, SosOrder order,
+                                       SosScale scale, Allocator* alloc = nullptr);
 [[nodiscard]] Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a,
                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, SosOrder order,
+                                       SosScale scale, Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> sos2tf(MatRef<f64> sos, f64 gain, Allocator* alloc = nullptr);
 [[nodiscard]] Result<ZpkResult> sos2zp(MatRef<f64> sos, f64 gain, Allocator* alloc = nullptr);
 [[nodiscard]] Result<StateSpaceResult> tf2ss(ArrayRef<f64> b, ArrayRef<f64> a,
                                              Allocator* alloc = nullptr);
+[[nodiscard]] Result<SimoStateSpaceResult> tf2ss_simo(MatRef<f64> b, ArrayRef<f64> a,
+                                                      Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> ss2tf(MatRef<f64> a, ArrayRef<f64> b, ArrayRef<f64> c, f64 d,
                                      Allocator* alloc = nullptr);
 
@@ -980,6 +1033,26 @@ struct DeconvResult {
     DeconvResult() noexcept = default;
     explicit DeconvResult(Allocator* alloc) noexcept : q(alloc), r(alloc) {}
     DeconvResult(Array<f64> q_in, Array<f64> r_in) noexcept : q(keel::move(q_in)), r(keel::move(r_in)) {}
+};
+
+struct DeconvComplexResult {
+    Array<c64> q;
+    Array<c64> r;
+
+    DeconvComplexResult() noexcept = default;
+    explicit DeconvComplexResult(Allocator* alloc) noexcept : q(alloc), r(alloc) {}
+    DeconvComplexResult(Array<c64> q_in, Array<c64> r_in) noexcept
+        : q(keel::move(q_in)), r(keel::move(r_in)) {}
+};
+
+struct TfComplexResult {
+    Array<c64> b;
+    Array<c64> a;
+
+    TfComplexResult() noexcept = default;
+    explicit TfComplexResult(Allocator* alloc) noexcept : b(alloc), a(alloc) {}
+    TfComplexResult(Array<c64> b_in, Array<c64> a_in) noexcept
+        : b(keel::move(b_in)), a(keel::move(a_in)) {}
 };
 
 [[nodiscard]] constexpr usize xcov_length(usize nx, usize ny, i32 maxlag = -1) noexcept {
@@ -1091,10 +1164,14 @@ constexpr void conv_3d_shaped_dims(usize m, usize n, usize mp, usize p, usize q,
 // Modulo-n circular convolution (`n == 0` uses linear length `x.size() + y.size() - 1`).
 [[nodiscard]] Error cconv(ArrayRef<f64> x, ArrayRef<f64> y, usize n, MutArrayRef<f64> out,
                           Allocator* alloc = nullptr);
+[[nodiscard]] Error cconv(ArrayRef<c64> x, ArrayRef<c64> y, usize n, MutArrayRef<c64> out,
+                          Allocator* alloc = nullptr);
 
 // Polynomial deconvolution b = conv(a, q) + r.
 [[nodiscard]] Result<DeconvResult> deconv(ArrayRef<f64> b, ArrayRef<f64> a,
                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<DeconvComplexResult> deconv(ArrayRef<c64> b, ArrayRef<c64> a,
+                                                 Allocator* alloc = nullptr);
 
 // Full cross-correlation (`len = 2 * max(nx, ny) - 1`, lags `-(max-1)..+(max-1)`).
 [[nodiscard]] Error xcorr(ArrayRef<f64> x, ArrayRef<f64> y, MutArrayRef<f64> r_out,
@@ -1287,8 +1364,20 @@ struct ArResult {
 // Frequency-domain Levi equation-error LSQ rational fitting (s-domain & z-domain).
 [[nodiscard]] Result<TfResult> invfreqs(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Result<TfResult> invfreqs(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na,
+                                        ArrayRef<f64> wt, i32 iter, f64 tol,
+                                        Allocator* alloc = nullptr);
 [[nodiscard]] Result<TfResult> invfreqz(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na,
                                         Allocator* alloc = nullptr);
+[[nodiscard]] Result<TfResult> invfreqz(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na,
+                                        ArrayRef<f64> wt, i32 iter, f64 tol,
+                                        Allocator* alloc = nullptr);
+[[nodiscard]] Result<TfComplexResult> invfreqs_complex(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb,
+                                                        i32 na, ArrayRef<f64> wt = {}, i32 iter = 0,
+                                                        f64 tol = 0.01, Allocator* alloc = nullptr);
+[[nodiscard]] Result<TfComplexResult> invfreqz_complex(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb,
+                                                        i32 na, ArrayRef<f64> wt = {}, i32 iter = 0,
+                                                        f64 tol = 0.01, Allocator* alloc = nullptr);
 
 // MUSIC & Eigenvector subspace pseudospectra (`p_out` & `f_out` length `nfft / 2 + 1`).
 [[nodiscard]] Error pmusic(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,
@@ -1646,6 +1735,8 @@ void deinterleave_complex(ArrayRef<c64> z, MutArrayRef<f64> re, MutArrayRef<f64>
 [[nodiscard]] bool sos_has_zero_a0(MatRef<f64> sos) noexcept;
 [[nodiscard]] Error sosfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y,
                                  Allocator* alloc = nullptr);
+[[nodiscard]] Error sosfilt_bno(MatRef<f64> sos, ArrayRef<f64> x, usize b_inner, usize sig_len,
+                                usize o_outer, MutArrayRef<f64> y, Allocator* alloc = nullptr);
 [[nodiscard]] Error sosfiltfilt_cols(MatRef<f64> sos, MatRef<f64> x, MutMatRef<f64> y,
                                      Allocator* alloc = nullptr);
 
@@ -1675,12 +1766,17 @@ void udecode_values(ArrayRef<f64> u, i32 n_bits, f64 v, bool is_signed, bool wra
 [[nodiscard]] f64 max_abs_f64(ArrayRef<f64> x) noexcept;
 [[nodiscard]] f64 max_abs_c64(ArrayRef<c64> x) noexcept;
 [[nodiscard]] Result<bool> is_stable_den(ArrayRef<f64> a, Allocator* alloc = nullptr);
+[[nodiscard]] Result<bool> is_stable_sos(MatRef<f64> sos, Allocator* alloc = nullptr);
+[[nodiscard]] Result<bool> is_stable_ctf(MatRef<f64> den, Allocator* alloc = nullptr);
 [[nodiscard]] Result<bool> is_minphase_tf(ArrayRef<f64> b, ArrayRef<f64> a,
                                           Allocator* alloc = nullptr);
 [[nodiscard]] Result<bool> is_maxphase_tf(ArrayRef<f64> b, ArrayRef<f64> a,
                                           Allocator* alloc = nullptr);
 [[nodiscard]] bool is_linphase_coeffs(ArrayRef<f64> b, f64 tol = 1e-12) noexcept;
 [[nodiscard]] bool is_allpass_coeffs(ArrayRef<f64> b, ArrayRef<f64> a, f64 tol = 1e-9) noexcept;
+[[nodiscard]] bool is_allpass_coeffs(ArrayRef<c64> b, ArrayRef<c64> a, f64 tol = 1e-9) noexcept;
+[[nodiscard]] usize filtord_sos(MatRef<f64> sos, f64 tol = 1e-12) noexcept;
+[[nodiscard]] usize filtord_ctf(MatRef<f64> num, MatRef<f64> den, f64 tol = 1e-12) noexcept;
 
 [[nodiscard]] Result<ZpkResult> ctf2zp(MatRef<f64> num, MatRef<f64> den, ArrayRef<f64> sv,
                                        Allocator* alloc = nullptr);
@@ -1689,6 +1785,9 @@ void pack_sos_row(ArrayRef<f64> b, ArrayRef<f64> a, usize row_idx, MutMatRef<f64
 
 [[nodiscard]] Error medfilt1_cols(MatRef<f64> x, usize k, bool zeropad, MutMatRef<f64> out,
                                   Allocator* alloc = nullptr);
+[[nodiscard]] Error medfilt1_bno(ArrayRef<f64> x, usize b_inner, usize sig_len, usize o_outer,
+                                 usize k, bool zeropad, bool omitnan, MutArrayRef<f64> out,
+                                 Allocator* alloc = nullptr);
 [[nodiscard]] Error fillgaps_cols(MatRef<f64> x, usize maxlen, usize order, MutMatRef<f64> out,
                                   Allocator* alloc = nullptr);
 [[nodiscard]] Error fillgaps_cols(MatRef<c64> x, usize maxlen, usize order, MutMatRef<c64> out,

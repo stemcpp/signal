@@ -796,6 +796,135 @@ Error filtfilt(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x, MutArrayRef<f6
     return Error::ok();
 }
 
+Error filtfilt_cols(ArrayRef<f64> b, ArrayRef<f64> a, MatRef<f64> x, MutMatRef<f64> y,
+                    bool strict_len, Allocator* alloc) {
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    if (y.rows() != rows || y.cols() != cols || a.empty() || a[0] == 0.0) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (rows == 0 || cols == 0) {
+        return Error::ok();
+    }
+    const usize nfilt = keel::max(b.size(), a.size());
+    const usize state_len = (nfilt > 0) ? (nfilt - 1) : 0;
+    const usize nfact = keel::max<usize>(1u, 3u * state_len);
+    if (strict_len && rows <= nfact) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64* src = x.data();
+    f64* dst = y.data();
+    for (usize c = 0; c < cols; ++c) {
+        KEEL_TRY(filtfilt(b, a, ArrayRef<f64>(src + c * rows, rows),
+                          MutArrayRef<f64>(dst + c * rows, rows), alloc));
+    }
+    return Error::ok();
+}
+
+Error filtfilt_sos_cols(MatRef<f64> sos, ArrayRef<f64> g, MatRef<f64> x, MutMatRef<f64> y,
+                        Allocator* alloc) {
+    const usize l_sec = sos.rows();
+    const usize rows = x.rows();
+    const usize cols = x.cols();
+    if (l_sec == 0 || sos.cols() != 6 || y.rows() != rows || y.cols() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!g.empty() && g.size() != 1u && g.size() != l_sec && g.size() != l_sec + 1u) {
+        return ErrorCode::InvalidArgument;
+    }
+    for (usize s = 0; s < l_sec; ++s) {
+        if (sos.at(s, 3u) == 0.0) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    if (rows == 0 || cols == 0) {
+        return Error::ok();
+    }
+    const usize ord = filtord_sos(sos);
+    const usize n_edge = keel::max<usize>(1u, 3u * ord);
+    if (rows <= n_edge) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+
+    Array<f64> b_sec(l_sec * 3u, 0.0, salloc);
+    Array<f64> a_sec(l_sec * 3u, 0.0, salloc);
+    Array<f64> zi_sec(l_sec * 2u, 0.0, salloc);
+    for (usize s = 0; s < l_sec; ++s) {
+        const f64 a0 = sos.at(s, 3u);
+        f64 g_s = 1.0;
+        if (g.size() == 1u) {
+            g_s = (s == 0u) ? g[0] : 1.0;
+        } else if (g.size() == l_sec) {
+            g_s = g[s];
+        } else if (g.size() == l_sec + 1u) {
+            g_s = (s + 1u == l_sec) ? (g[s] * g[l_sec]) : g[s];
+        }
+        const f64 b0 = (sos.at(s, 0u) / a0) * g_s;
+        const f64 b1 = (sos.at(s, 1u) / a0) * g_s;
+        const f64 b2 = (sos.at(s, 2u) / a0) * g_s;
+        const f64 a1 = sos.at(s, 4u) / a0;
+        const f64 a2 = sos.at(s, 5u) / a0;
+        b_sec[s * 3u + 0u] = b0;
+        b_sec[s * 3u + 1u] = b1;
+        b_sec[s * 3u + 2u] = b2;
+        a_sec[s * 3u + 0u] = 1.0;
+        a_sec[s * 3u + 1u] = a1;
+        a_sec[s * 3u + 2u] = a2;
+
+        const f64 r0 = b1 - b0 * a1;
+        const f64 r1 = b2 - b0 * a2;
+        const f64 sum_a = 1.0 + a1 + a2;
+        if (keel::abs(sum_a) > 1e-14) {
+            const f64 z0 = (r0 + r1) / sum_a;
+            const f64 z1 = r1 - a2 * z0;
+            zi_sec[s * 2u + 0u] = z0;
+            zi_sec[s * 2u + 1u] = z1;
+        }
+    }
+
+    const usize ext_len = rows + 2u * n_edge;
+    Array<f64> cur(rows, 0.0, salloc);
+    Array<f64> ext(ext_len, 0.0, salloc);
+    Array<f64> fwd(ext_len, 0.0, salloc);
+    Array<f64> bwd(ext_len, 0.0, salloc);
+    const f64* src = x.data();
+    f64* dst = y.data();
+
+    for (usize c = 0; c < cols; ++c) {
+        copy_slice_elems(cur.as_mut_ref(), ArrayRef<f64>(src + c * rows, rows));
+        for (usize s = 0; s < l_sec; ++s) {
+            const ArrayRef<f64> bs(b_sec.data() + s * 3u, 3u);
+            const ArrayRef<f64> as_r(a_sec.data() + s * 3u, 3u);
+            const f64 z0 = zi_sec[s * 2u + 0u];
+            const f64 z1 = zi_sec[s * 2u + 1u];
+
+            for (usize i = 0; i < n_edge; ++i) {
+                ext[i] = 2.0 * cur[0] - cur[n_edge - i];
+            }
+            for (usize i = 0; i < rows; ++i) {
+                ext[n_edge + i] = cur[i];
+            }
+            for (usize i = 0; i < n_edge; ++i) {
+                ext[n_edge + rows + i] = 2.0 * cur[rows - 1u] - cur[rows - 2u - i];
+            }
+            const f64 zi_f[2] = {z0 * ext[0], z1 * ext[0]};
+            KEEL_TRY(filter_df2t(bs, as_r, ext.as_ref(), ArrayRef<f64>(zi_f, 2u),
+                                 fwd.as_mut_ref(), {}, salloc));
+            reverse_slice_elems(fwd.as_mut_ref());
+            const f64 zi_b[2] = {z0 * fwd[0], z1 * fwd[0]};
+            KEEL_TRY(filter_df2t(bs, as_r, fwd.as_ref(), ArrayRef<f64>(zi_b, 2u),
+                                 bwd.as_mut_ref(), {}, salloc));
+            reverse_slice_elems(bwd.as_mut_ref());
+            copy_slice_elems(cur.as_mut_ref(), ArrayRef<f64>(bwd).slice(n_edge, rows));
+        }
+        copy_slice_elems(MutArrayRef<f64>(dst + c * rows, rows), cur.as_ref());
+    }
+    return Error::ok();
+}
+
 namespace {
 
 inline c64 eval_freqz_real_at(ArrayRef<f64> b, ArrayRef<f64> a, f64 w) noexcept {
@@ -1181,6 +1310,74 @@ Error polyscale(MatRef<c64> p, ArrayRef<c64> scale, MutMatRef<c64> out, Allocato
         for (usize i = 0; i < rows; ++i) {
             const usize lin = k * rows + i;
             out_ptr[lin] = p_ptr[lin] * fk;
+        }
+    }
+    return Error::ok();
+}
+
+Error polyscale_outer(ArrayRef<f64> p_col, ArrayRef<f64> scale, MutMatRef<f64> out,
+                      Allocator* alloc) {
+    const usize m = p_col.size();
+    if (m == 0) return Error::ok();
+    if (out.rows() != m || out.cols() != m) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool scalar_s = (scale.size() == 1);
+    if (!scalar_s && scale.size() != m) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> factor(m, 1.0, scratch.allocator());
+    if (scalar_s) {
+        const f64 a = scale[0];
+        for (usize k = 1; k < m; ++k) factor[k] = factor[k - 1] * a;
+    } else {
+        for (usize k = 1; k < m; ++k) {
+            const f64 base = scale[k];
+            f64 acc = 1.0;
+            for (usize e = 0; e < k; ++e) acc *= base;
+            factor[k] = acc;
+        }
+    }
+    f64* out_ptr = out.data();
+    for (usize k = 0; k < m; ++k) {
+        const f64 fk = factor[k];
+        for (usize i = 0; i < m; ++i) {
+            out_ptr[k * m + i] = p_col[i] * fk;
+        }
+    }
+    return Error::ok();
+}
+
+Error polyscale_outer(ArrayRef<c64> p_col, ArrayRef<c64> scale, MutMatRef<c64> out,
+                      Allocator* alloc) {
+    const usize m = p_col.size();
+    if (m == 0) return Error::ok();
+    if (out.rows() != m || out.cols() != m) {
+        return ErrorCode::InvalidArgument;
+    }
+    const bool scalar_s = (scale.size() == 1);
+    if (!scalar_s && scale.size() != m) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> factor(m, c64(1.0, 0.0), scratch.allocator());
+    if (scalar_s) {
+        const c64 a = scale[0];
+        for (usize k = 1; k < m; ++k) factor[k] = factor[k - 1] * a;
+    } else {
+        for (usize k = 1; k < m; ++k) {
+            const c64 base = scale[k];
+            c64 acc(1.0, 0.0);
+            for (usize e = 0; e < k; ++e) acc *= base;
+            factor[k] = acc;
+        }
+    }
+    c64* out_ptr = out.data();
+    for (usize k = 0; k < m; ++k) {
+        const c64 fk = factor[k];
+        for (usize i = 0; i < m; ++i) {
+            out_ptr[k * m + i] = p_col[i] * fk;
         }
     }
     return Error::ok();

@@ -1861,6 +1861,14 @@ void split_roots(ArrayRef<c64> v, Array<f64>& reals, Array<c64>& pair_ups, Alloc
             reals.push_back(v[i].real());
         }
     }
+    keel::sort(pair_ups, [](const c64& a, const c64& b) noexcept {
+        const f64 tol = 1e-12 * (1.0 + keel::max(keel::abs(a), keel::abs(b)));
+        if (keel::abs(a.real() - b.real()) > tol) {
+            return a.real() < b.real();
+        }
+        return keel::abs(a.imag()) < keel::abs(b.imag());
+    });
+    keel::sort(reals);
 }
 
 } // namespace

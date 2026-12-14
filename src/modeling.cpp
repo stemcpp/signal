@@ -161,9 +161,53 @@ ArResult solve_ar_cov(ArrayRef<f64> r, i32 p, Allocator* alloc) {
     return out;
 }
 
+Array<c64> solve_linear_system_c64(Array<c64>& a, Array<c64>& b, i32 p, Allocator* alloc) {
+    const usize up = as<usize>(p);
+    for (i32 k = 0; k < p; ++k) {
+        const usize uk = as<usize>(k);
+        i32 piv = k;
+        f64 piv_val = keel::abs(a[uk * up + uk]);
+        for (i32 i = k + 1; i < p; ++i) {
+            const f64 v = keel::abs(a[as<usize>(i) * up + uk]);
+            if (v > piv_val) {
+                piv_val = v;
+                piv = i;
+            }
+        }
+        if (piv_val < 1e-300) continue;
+        if (piv != k) {
+            const usize upiv = as<usize>(piv);
+            for (i32 j = k; j < p; ++j) {
+                keel::swap(a[uk * up + as<usize>(j)], a[upiv * up + as<usize>(j)]);
+            }
+            keel::swap(b[uk], b[upiv]);
+        }
+        const c64 diag = a[uk * up + uk];
+        for (i32 i = k + 1; i < p; ++i) {
+            const usize ui = as<usize>(i);
+            const c64 f = a[ui * up + uk] / diag;
+            for (i32 j = k; j < p; ++j) {
+                a[ui * up + as<usize>(j)] -= f * a[uk * up + as<usize>(j)];
+            }
+            b[ui] -= f * b[uk];
+        }
+    }
+    Array<c64> x(up, c64(0.0, 0.0), alloc);
+    for (i32 i = p - 1; i >= 0; --i) {
+        const usize ui = as<usize>(i);
+        c64 s = b[ui];
+        for (i32 j = i + 1; j < p; ++j) {
+            s -= a[ui * up + as<usize>(j)] * x[as<usize>(j)];
+        }
+        const c64 diag = a[ui * up + ui];
+        x[ui] = (keel::abs(diag) > 1e-300) ? (s / diag) : c64(0.0, 0.0);
+    }
+    return x;
+}
+
 Result<TfResult> invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, bool descending,
-                             Allocator* alloc) {
-    if (nb < 0 || na < 0 || h.size() != x.size()) {
+                             ArrayRef<f64> wt, i32 iter, f64 tol, Allocator* alloc) {
+    if (nb < 0 || na < 0 || h.size() != x.size() || (!wt.empty() && wt.size() != h.size())) {
         return ErrorCode::InvalidArgument;
     }
     const i32 k_cnt = as<i32>(h.size());
@@ -173,17 +217,19 @@ Result<TfResult> invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, b
     }
 
     ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
     const usize unv = as<usize>(nv);
     const usize rows = as<usize>(2 * k_cnt);
-    Array<f64> ar(rows * unv, 0.0, scratch.allocator());
-    Array<f64> rhs(rows, 0.0, scratch.allocator());
+    Array<f64> ar(rows * unv, 0.0, salloc);
+    Array<f64> rhs(rows, 0.0, salloc);
 
     const i32 m_deg = keel::max(nb, na);
-    Array<c64> xpow(as<usize>(m_deg + 1), c64(0.0, 0.0), scratch.allocator());
-    Array<c64> row(unv, c64(0.0, 0.0), scratch.allocator());
+    Array<c64> xpow(as<usize>(m_deg + 1), c64(0.0, 0.0), salloc);
+    Array<c64> row(unv, c64(0.0, 0.0), salloc);
 
     for (i32 k = 0; k < k_cnt; ++k) {
         const usize uk = as<usize>(k);
+        const f64 w_sqrt = wt.empty() ? 1.0 : keel::sqrt(keel::max(0.0, wt[uk]));
         xpow[0] = c64(1.0, 0.0);
         for (i32 i = 1; i <= m_deg; ++i) {
             xpow[as<usize>(i)] = xpow[as<usize>(i - 1)] * x[uk];
@@ -199,15 +245,15 @@ Result<TfResult> invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, b
         }
 
         for (i32 c = 0; c < nv; ++c) {
-            ar[(2 * uk) * unv + as<usize>(c)] = row[as<usize>(c)].real();
-            ar[(2 * uk + 1) * unv + as<usize>(c)] = row[as<usize>(c)].imag();
+            ar[(2 * uk) * unv + as<usize>(c)] = w_sqrt * row[as<usize>(c)].real();
+            ar[(2 * uk + 1) * unv + as<usize>(c)] = w_sqrt * row[as<usize>(c)].imag();
         }
-        rhs[2 * uk] = rhs_c.real();
-        rhs[2 * uk + 1] = rhs_c.imag();
+        rhs[2 * uk] = w_sqrt * rhs_c.real();
+        rhs[2 * uk + 1] = w_sqrt * rhs_c.imag();
     }
 
-    Array<f64> ata(unv * unv, 0.0, scratch.allocator());
-    Array<f64> atb(unv, 0.0, scratch.allocator());
+    Array<f64> ata(unv * unv, 0.0, salloc);
+    Array<f64> atb(unv, 0.0, salloc);
     for (i32 i = 0; i < nv; ++i) {
         const usize ui = as<usize>(i);
         for (i32 j = 0; j < nv; ++j) {
@@ -221,11 +267,207 @@ Result<TfResult> invfreq_lsq(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na, b
         atb[ui] = s;
     }
 
-    const Array<f64> theta = solve_linear_system(ata, atb, nv, scratch.allocator());
+    Array<f64> theta = solve_linear_system(ata, atb, nv, salloc);
+
+    if (iter > 0) {
+        const f64 tol_eff = (tol > 0.0) ? tol : 0.01;
+        Array<f64> jmat(rows * unv, 0.0, salloc);
+        Array<f64> err_v(rows, 0.0, salloc);
+        for (i32 it = 0; it < iter; ++it) {
+            for (i32 k = 0; k < k_cnt; ++k) {
+                const usize uk = as<usize>(k);
+                const f64 w_sqrt = wt.empty() ? 1.0 : keel::sqrt(keel::max(0.0, wt[uk]));
+                xpow[0] = c64(1.0, 0.0);
+                for (i32 i = 1; i <= m_deg; ++i) {
+                    xpow[as<usize>(i)] = xpow[as<usize>(i - 1)] * x[uk];
+                }
+                c64 bv(0.0, 0.0);
+                c64 av = descending ? xpow[as<usize>(na)] : c64(1.0, 0.0);
+                for (i32 i = 0; i <= nb; ++i) {
+                    const usize p_idx = as<usize>(descending ? (nb - i) : i);
+                    bv += theta[as<usize>(i)] * xpow[p_idx];
+                }
+                for (i32 j = 1; j <= na; ++j) {
+                    const usize p_idx = as<usize>(descending ? (na - j) : j);
+                    av += theta[as<usize>(nb + j)] * xpow[p_idx];
+                }
+                if (keel::abs(av) < 1e-15) av = c64(1e-15, 0.0);
+                const c64 h_hat = bv / av;
+                const c64 res = h[uk] - h_hat;
+                const c64 b_over_a2 = h_hat / av;
+                for (i32 i = 0; i <= nb; ++i) {
+                    const usize p_idx = as<usize>(descending ? (nb - i) : i);
+                    row[as<usize>(i)] = xpow[p_idx] / av;
+                }
+                for (i32 j = 1; j <= na; ++j) {
+                    const usize p_idx = as<usize>(descending ? (na - j) : j);
+                    row[as<usize>(nb + j)] = -b_over_a2 * xpow[p_idx];
+                }
+                for (i32 c = 0; c < nv; ++c) {
+                    jmat[(2 * uk) * unv + as<usize>(c)] = w_sqrt * row[as<usize>(c)].real();
+                    jmat[(2 * uk + 1) * unv + as<usize>(c)] = w_sqrt * row[as<usize>(c)].imag();
+                }
+                err_v[2 * uk] = w_sqrt * res.real();
+                err_v[2 * uk + 1] = w_sqrt * res.imag();
+            }
+            for (i32 i = 0; i < nv; ++i) {
+                const usize ui = as<usize>(i);
+                for (i32 j = 0; j < nv; ++j) {
+                    const usize uj = as<usize>(j);
+                    f64 s = 0.0;
+                    for (usize r = 0; r < rows; ++r) s += jmat[r * unv + ui] * jmat[r * unv + uj];
+                    ata[ui * unv + uj] = s;
+                }
+                f64 s = 0.0;
+                for (usize r = 0; r < rows; ++r) s += jmat[r * unv + ui] * err_v[r];
+                atb[ui] = s;
+            }
+            const Array<f64> step = solve_linear_system(ata, atb, nv, salloc);
+            f64 norm_step = 0.0;
+            f64 norm_theta = 0.0;
+            for (i32 i = 0; i < nv; ++i) {
+                theta[as<usize>(i)] += step[as<usize>(i)];
+                norm_step += step[as<usize>(i)] * step[as<usize>(i)];
+                norm_theta += theta[as<usize>(i)] * theta[as<usize>(i)];
+            }
+            if (keel::sqrt(norm_step) <= tol_eff * keel::max(1.0, keel::sqrt(norm_theta))) {
+                break;
+            }
+        }
+    }
+
     TfResult out{Array<f64>(as<usize>(nb + 1), 0.0, alloc),
                  Array<f64>(as<usize>(na + 1), 0.0, alloc)};
     for (i32 i = 0; i <= nb; ++i) out.b[as<usize>(i)] = theta[as<usize>(i)];
     out.a[0] = 1.0;
+    for (i32 j = 1; j <= na; ++j) out.a[as<usize>(j)] = theta[as<usize>(nb + j)];
+    return out;
+}
+
+Result<TfComplexResult> invfreq_lsq_complex(ArrayRef<c64> h, ArrayRef<c64> x, i32 nb, i32 na,
+                                            bool descending, ArrayRef<f64> wt, i32 iter, f64 tol,
+                                            Allocator* alloc) {
+    if (nb < 0 || na < 0 || h.size() != x.size() || (!wt.empty() && wt.size() != h.size())) {
+        return ErrorCode::InvalidArgument;
+    }
+    const i32 k_cnt = as<i32>(h.size());
+    const i32 nv = nb + 1 + na;
+    if (k_cnt < nv) {
+        return ErrorCode::InvalidArgument;
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Allocator* salloc = scratch.allocator();
+    const usize unv = as<usize>(nv);
+    const usize uk_cnt = as<usize>(k_cnt);
+    Array<c64> ac(uk_cnt * unv, c64(0.0, 0.0), salloc);
+    Array<c64> rhs(uk_cnt, c64(0.0, 0.0), salloc);
+
+    const i32 m_deg = keel::max(nb, na);
+    Array<c64> xpow(as<usize>(m_deg + 1), c64(0.0, 0.0), salloc);
+
+    for (i32 k = 0; k < k_cnt; ++k) {
+        const usize uk = as<usize>(k);
+        const f64 w_sqrt = wt.empty() ? 1.0 : keel::sqrt(keel::max(0.0, wt[uk]));
+        xpow[0] = c64(1.0, 0.0);
+        for (i32 i = 1; i <= m_deg; ++i) {
+            xpow[as<usize>(i)] = xpow[as<usize>(i - 1)] * x[uk];
+        }
+        c64 rhs_c = -h[uk];
+        if (descending) {
+            for (i32 i = 0; i <= nb; ++i) ac[uk * unv + as<usize>(i)] = -w_sqrt * xpow[as<usize>(nb - i)];
+            for (i32 j = 1; j <= na; ++j) ac[uk * unv + as<usize>(nb + j)] = w_sqrt * h[uk] * xpow[as<usize>(na - j)];
+            rhs_c = -h[uk] * xpow[as<usize>(na)];
+        } else {
+            for (i32 i = 0; i <= nb; ++i) ac[uk * unv + as<usize>(i)] = -w_sqrt * xpow[as<usize>(i)];
+            for (i32 j = 1; j <= na; ++j) ac[uk * unv + as<usize>(nb + j)] = w_sqrt * h[uk] * xpow[as<usize>(j)];
+        }
+        rhs[uk] = w_sqrt * rhs_c;
+    }
+
+    Array<c64> aha(unv * unv, c64(0.0, 0.0), salloc);
+    Array<c64> ahb(unv, c64(0.0, 0.0), salloc);
+    for (i32 i = 0; i < nv; ++i) {
+        const usize ui = as<usize>(i);
+        for (i32 j = 0; j < nv; ++j) {
+            const usize uj = as<usize>(j);
+            c64 s(0.0, 0.0);
+            for (usize r = 0; r < uk_cnt; ++r) s += keel::conj(ac[r * unv + ui]) * ac[r * unv + uj];
+            aha[ui * unv + uj] = s;
+        }
+        c64 s(0.0, 0.0);
+        for (usize r = 0; r < uk_cnt; ++r) s += keel::conj(ac[r * unv + ui]) * rhs[r];
+        ahb[ui] = s;
+    }
+
+    Array<c64> theta = solve_linear_system_c64(aha, ahb, nv, salloc);
+
+    if (iter > 0) {
+        const f64 tol_eff = (tol > 0.0) ? tol : 0.01;
+        Array<c64> jmat(uk_cnt * unv, c64(0.0, 0.0), salloc);
+        Array<c64> err_v(uk_cnt, c64(0.0, 0.0), salloc);
+        for (i32 it = 0; it < iter; ++it) {
+            for (i32 k = 0; k < k_cnt; ++k) {
+                const usize uk = as<usize>(k);
+                const f64 w_sqrt = wt.empty() ? 1.0 : keel::sqrt(keel::max(0.0, wt[uk]));
+                xpow[0] = c64(1.0, 0.0);
+                for (i32 i = 1; i <= m_deg; ++i) {
+                    xpow[as<usize>(i)] = xpow[as<usize>(i - 1)] * x[uk];
+                }
+                c64 bv(0.0, 0.0);
+                c64 av = descending ? xpow[as<usize>(na)] : c64(1.0, 0.0);
+                for (i32 i = 0; i <= nb; ++i) {
+                    const usize p_idx = as<usize>(descending ? (nb - i) : i);
+                    bv += theta[as<usize>(i)] * xpow[p_idx];
+                }
+                for (i32 j = 1; j <= na; ++j) {
+                    const usize p_idx = as<usize>(descending ? (na - j) : j);
+                    av += theta[as<usize>(nb + j)] * xpow[p_idx];
+                }
+                if (keel::abs(av) < 1e-15) av = c64(1e-15, 0.0);
+                const c64 h_hat = bv / av;
+                const c64 res = h[uk] - h_hat;
+                const c64 b_over_a2 = h_hat / av;
+                for (i32 i = 0; i <= nb; ++i) {
+                    const usize p_idx = as<usize>(descending ? (nb - i) : i);
+                    jmat[uk * unv + as<usize>(i)] = w_sqrt * (xpow[p_idx] / av);
+                }
+                for (i32 j = 1; j <= na; ++j) {
+                    const usize p_idx = as<usize>(descending ? (na - j) : j);
+                    jmat[uk * unv + as<usize>(nb + j)] = -w_sqrt * (b_over_a2 * xpow[p_idx]);
+                }
+                err_v[uk] = w_sqrt * res;
+            }
+            for (i32 i = 0; i < nv; ++i) {
+                const usize ui = as<usize>(i);
+                for (i32 j = 0; j < nv; ++j) {
+                    const usize uj = as<usize>(j);
+                    c64 s(0.0, 0.0);
+                    for (usize r = 0; r < uk_cnt; ++r) s += keel::conj(jmat[r * unv + ui]) * jmat[r * unv + uj];
+                    aha[ui * unv + uj] = s;
+                }
+                c64 s(0.0, 0.0);
+                for (usize r = 0; r < uk_cnt; ++r) s += keel::conj(jmat[r * unv + ui]) * err_v[r];
+                ahb[ui] = s;
+            }
+            const Array<c64> step = solve_linear_system_c64(aha, ahb, nv, salloc);
+            f64 norm_step = 0.0;
+            f64 norm_theta = 0.0;
+            for (i32 i = 0; i < nv; ++i) {
+                theta[as<usize>(i)] += step[as<usize>(i)];
+                norm_step += keel::norm(step[as<usize>(i)]);
+                norm_theta += keel::norm(theta[as<usize>(i)]);
+            }
+            if (keel::sqrt(norm_step) <= tol_eff * keel::max(1.0, keel::sqrt(norm_theta))) {
+                break;
+            }
+        }
+    }
+
+    TfComplexResult out{Array<c64>(as<usize>(nb + 1), c64(0.0, 0.0), alloc),
+                        Array<c64>(as<usize>(na + 1), c64(0.0, 0.0), alloc)};
+    for (i32 i = 0; i <= nb; ++i) out.b[as<usize>(i)] = theta[as<usize>(i)];
+    out.a[0] = c64(1.0, 0.0);
     for (i32 j = 1; j <= na; ++j) out.a[as<usize>(j)] = theta[as<usize>(nb + j)];
     return out;
 }
@@ -721,8 +963,7 @@ Result<TfResult> stmcb(ArrayRef<f64> y, ArrayRef<f64> x_opt, i32 nb, i32 na, i32
     out.a[0] = 1.0;
 
     if (ai_opt.empty()) {
-        KEEL_TRY_ASSIGN(const TfResult init,
-                        prony(y, x_opt.empty() ? nb : 0, na, scratch.allocator()));
+        KEEL_TRY_ASSIGN(const TfResult init, prony(y, 0, na, scratch.allocator()));
         for (usize k = 0; k < init.b.size() && k < out.b.size(); ++k) out.b[k] = init.b[k];
         for (usize k = 0; k < init.a.size() && k < out.a.size(); ++k) out.a[k] = init.a[k];
         out.a[0] = 1.0;
@@ -892,19 +1133,47 @@ Error lsf2poly(ArrayRef<f64> lsf, MutArrayRef<f64> a_out, Allocator* alloc) {
 }
 
 Result<TfResult> invfreqs(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, Allocator* alloc) {
+    return invfreqs(h, w, nb, na, {}, 0, 0.01, alloc);
+}
+
+Result<TfResult> invfreqs(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, ArrayRef<f64> wt,
+                          i32 iter, f64 tol, Allocator* alloc) {
     if (h.size() != w.size()) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> x(w.size(), c64(0.0, 0.0), scratch.allocator());
     for (usize k = 0; k < w.size(); ++k) x[k] = c64(0.0, w[k]);
-    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/true, alloc);
+    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/true, wt, iter, tol, alloc);
 }
 
 Result<TfResult> invfreqz(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, Allocator* alloc) {
+    return invfreqz(h, w, nb, na, {}, 0, 0.01, alloc);
+}
+
+Result<TfResult> invfreqz(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na, ArrayRef<f64> wt,
+                          i32 iter, f64 tol, Allocator* alloc) {
     if (h.size() != w.size()) return ErrorCode::InvalidArgument;
     ArenaTemp scratch = keel::get_scratch(alloc);
     Array<c64> x(w.size(), c64(0.0, 0.0), scratch.allocator());
     for (usize k = 0; k < w.size(); ++k) x[k] = c64(keel::cos(-w[k]), keel::sin(-w[k]));
-    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/false, alloc);
+    return invfreq_lsq(h, x.as_ref(), nb, na, /*descending=*/false, wt, iter, tol, alloc);
+}
+
+Result<TfComplexResult> invfreqs_complex(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na,
+                                         ArrayRef<f64> wt, i32 iter, f64 tol, Allocator* alloc) {
+    if (h.size() != w.size()) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> x(w.size(), c64(0.0, 0.0), scratch.allocator());
+    for (usize k = 0; k < w.size(); ++k) x[k] = c64(0.0, w[k]);
+    return invfreq_lsq_complex(h, x.as_ref(), nb, na, /*descending=*/true, wt, iter, tol, alloc);
+}
+
+Result<TfComplexResult> invfreqz_complex(ArrayRef<c64> h, ArrayRef<f64> w, i32 nb, i32 na,
+                                         ArrayRef<f64> wt, i32 iter, f64 tol, Allocator* alloc) {
+    if (h.size() != w.size()) return ErrorCode::InvalidArgument;
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<c64> x(w.size(), c64(0.0, 0.0), scratch.allocator());
+    for (usize k = 0; k < w.size(); ++k) x[k] = c64(keel::cos(-w[k]), keel::sin(-w[k]));
+    return invfreq_lsq_complex(h, x.as_ref(), nb, na, /*descending=*/false, wt, iter, tol, alloc);
 }
 
 Error pmusic(ArrayRef<f64> x, i32 p, i32 nfft, f64 fs, MutArrayRef<f64> p_out,

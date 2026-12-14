@@ -322,6 +322,72 @@ Error upfirdn(ArrayRef<c32> x, ArrayRef<c32> h, usize p, usize q, MutArrayRef<c3
     return upfirdn_impl<c32, c32>(x, h, p, q, out, alloc);
 }
 
+namespace {
+
+template <typename SampleT, typename TapT>
+Error upfirdn_cols_impl(MatRef<SampleT> x, MatRef<TapT> h, usize p, usize q,
+                        MutMatRef<SampleT> out, Allocator* alloc) {
+    const usize lx = x.rows();
+    const usize cx = x.cols();
+    const usize lh = h.rows();
+    const usize ch = h.cols();
+    const usize out_rows = upfirdn_length(lx, lh, p, q);
+    const usize out_cols = keel::max(cx, ch);
+    if ((cx != 1u && ch != 1u && cx != ch) || out.rows() != out_rows || out.cols() != out_cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const SampleT* xd = x.data();
+    const TapT* hd = h.data();
+    SampleT* od = out.data();
+    for (usize c = 0u; c < out_cols; ++c) {
+        const usize xc = (cx == 1u) ? 0u : c;
+        const usize hc = (ch == 1u) ? 0u : c;
+        KEEL_TRY(upfirdn_impl<SampleT, TapT>(
+            ArrayRef<SampleT>(xd + xc * lx, lx), ArrayRef<TapT>(hd + hc * lh, lh), p, q,
+            MutArrayRef<SampleT>(od + c * out_rows, out_rows), alloc));
+    }
+    return Error::ok();
+}
+
+template <typename T>
+Error fftfilt_cols_impl(MatRef<T> b, MatRef<T> x, usize nfft, MutMatRef<T> out, Allocator* alloc) {
+    const usize nb = b.rows();
+    const usize cb = b.cols();
+    const usize nx = x.rows();
+    const usize cx = x.cols();
+    const usize out_cols = keel::max(cb, cx);
+    if ((cb != 1u && cx != 1u && cb != cx) || out.rows() != nx || out.cols() != out_cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const T* bd = b.data();
+    const T* xd = x.data();
+    T* od = out.data();
+    for (usize c = 0u; c < out_cols; ++c) {
+        const usize bc = (cb == 1u) ? 0u : c;
+        const usize xc = (cx == 1u) ? 0u : c;
+        KEEL_TRY(fftfilt(ArrayRef<T>(bd + bc * nb, nb), ArrayRef<T>(xd + xc * nx, nx), nfft,
+                         MutArrayRef<T>(od + c * nx, nx), alloc));
+    }
+    return Error::ok();
+}
+
+} // namespace
+
+Error upfirdn_cols(MatRef<f64> x, MatRef<f64> h, usize p, usize q, MutMatRef<f64> out,
+                   Allocator* alloc) {
+    return upfirdn_cols_impl<f64, f64>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn_cols(MatRef<c64> x, MatRef<f64> h, usize p, usize q, MutMatRef<c64> out,
+                   Allocator* alloc) {
+    return upfirdn_cols_impl<c64, f64>(x, h, p, q, out, alloc);
+}
+
+Error upfirdn_cols(MatRef<c64> x, MatRef<c64> h, usize p, usize q, MutMatRef<c64> out,
+                   Allocator* alloc) {
+    return upfirdn_cols_impl<c64, c64>(x, h, p, q, out, alloc);
+}
+
 Error fftfilt(ArrayRef<f64> b, ArrayRef<f64> x, usize nfft, MutArrayRef<f64> out,
               Allocator* alloc) {
     return fftfilt_real_impl<f64>(b, x, nfft, out, alloc);
@@ -340,6 +406,16 @@ Error fftfilt(ArrayRef<c64> b, ArrayRef<c64> x, usize nfft, MutArrayRef<c64> out
 Error fftfilt(ArrayRef<c32> b, ArrayRef<c32> x, usize nfft, MutArrayRef<c32> out,
               Allocator* alloc) {
     return fftfilt_complex_impl<f32>(b, x, nfft, out, alloc);
+}
+
+Error fftfilt_cols(MatRef<f64> b, MatRef<f64> x, usize nfft, MutMatRef<f64> out,
+                   Allocator* alloc) {
+    return fftfilt_cols_impl<f64>(b, x, nfft, out, alloc);
+}
+
+Error fftfilt_cols(MatRef<c64> b, MatRef<c64> x, usize nfft, MutMatRef<c64> out,
+                   Allocator* alloc) {
+    return fftfilt_cols_impl<c64>(b, x, nfft, out, alloc);
 }
 
 Result<Array<f64>> decimate(ArrayRef<f64> x, usize factor, Allocator* alloc) {

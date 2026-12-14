@@ -239,6 +239,51 @@ Error append_section_roots(const f64* coeffs, usize n, Array<c64>& out, Allocato
 
 Result<SosResult> zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
                          bool surplus_at_origin, Allocator* alloc) {
+    return zp2sos(zeros_in, poles_in, gain, SosOrder::Up, SosScale::None, surplus_at_origin, alloc);
+}
+
+namespace {
+
+f64 eval_tf_lp_norm(ArrayRef<f64> num, ArrayRef<f64> den, SosScale scale) noexcept {
+    constexpr usize kGrid = 2048u;
+    const f64 d_theta = kPi / as<f64>(kGrid);
+    auto mag_at = [&](f64 w) noexcept -> f64 {
+        const c64 ejw(keel::cos(w), -keel::sin(w));
+        c64 nv(0.0, 0.0);
+        c64 dv(0.0, 0.0);
+        c64 pw(1.0, 0.0);
+        for (usize i = 0u; i < num.size(); ++i) {
+            nv += num[i] * pw;
+            pw *= ejw;
+        }
+        pw = c64(1.0, 0.0);
+        for (usize i = 0u; i < den.size(); ++i) {
+            dv += den[i] * pw;
+            pw *= ejw;
+        }
+        const f64 dm = keel::abs(dv);
+        return (dm > 1e-300) ? (keel::abs(nv) / dm) : 0.0;
+    };
+    if (scale == SosScale::Inf) {
+        f64 mx = 0.0;
+        for (usize m = 0u; m <= kGrid; ++m) {
+            mx = keel::max(mx, mag_at(as<f64>(m) * d_theta));
+        }
+        return mx;
+    }
+    f64 sum2 = 0.0;
+    for (usize m = 0u; m <= kGrid; ++m) {
+        const f64 v = mag_at(as<f64>(m) * d_theta);
+        const f64 w = (m == 0u || m == kGrid) ? 0.5 : 1.0;
+        sum2 += w * v * v;
+    }
+    return keel::sqrt(sum2 / as<f64>(kGrid));
+}
+
+} // namespace
+
+Result<SosResult> zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gain,
+                         SosOrder order, SosScale scale, bool surplus_at_origin, Allocator* alloc) {
     if (poles_in.empty()) {
         return ErrorCode::InvalidArgument;
     }
@@ -288,19 +333,49 @@ Result<SosResult> zp2sos(ArrayRef<c64> zeros_in, ArrayRef<c64> poles_in, f64 gai
     SosResult out{Array<f64>(num_sec * 6, 0.0, alloc), num_sec, gain};
     f64* p = out.sos.data();
     for (usize r = 0; r < num_sec; ++r) {
-        if (no_zeros[r] != 0 && surplus_at_origin) {
+        const usize src = (order == SosOrder::Down) ? (num_sec - 1u - r) : r;
+        if (no_zeros[src] != 0 && surplus_at_origin) {
             p[0 * num_sec + r] = 0.0;
             p[1 * num_sec + r] = 0.0;
             p[2 * num_sec + r] = 1.0;
         } else {
             p[0 * num_sec + r] = 1.0;
-            p[1 * num_sec + r] = b1s[r];
-            p[2 * num_sec + r] = b2s[r];
+            p[1 * num_sec + r] = b1s[src];
+            p[2 * num_sec + r] = b2s[src];
         }
         p[3 * num_sec + r] = 1.0;
-        p[4 * num_sec + r] = a1s[r];
-        p[5 * num_sec + r] = a2s[r];
+        p[4 * num_sec + r] = a1s[src];
+        p[5 * num_sec + r] = a2s[src];
     }
+
+    if (scale != SosScale::None && num_sec > 0u) {
+        Array<f64> num_acc(1u, 1.0, scratch.allocator());
+        Array<f64> den_acc(1u, 1.0, scratch.allocator());
+        Array<f64> s_norm(num_sec, 1.0, scratch.allocator());
+        for (usize r = 0u; r < num_sec; ++r) {
+            const f64 ar[3] = {p[3 * num_sec + r], p[4 * num_sec + r], p[5 * num_sec + r]};
+            den_acc = stem::poly::mul(den_acc.as_ref(), ArrayRef<f64>(ar, 3u), scratch.allocator());
+            const f64 nrm = eval_tf_lp_norm(num_acc.as_ref(), den_acc.as_ref(), scale);
+            s_norm[r] = (nrm > 1e-300) ? nrm : 1.0;
+            if (r + 1u < num_sec) {
+                const f64 br[3] = {p[0 * num_sec + r], p[1 * num_sec + r], p[2 * num_sec + r]};
+                num_acc = stem::poly::mul(num_acc.as_ref(), ArrayRef<f64>(br, 3u), scratch.allocator());
+            }
+        }
+        out.gain = 1.0 / s_norm[0];
+        for (usize r = 0u; r + 1u < num_sec; ++r) {
+            const f64 sc = s_norm[r] / s_norm[r + 1u];
+            p[0 * num_sec + r] *= sc;
+            p[1 * num_sec + r] *= sc;
+            p[2 * num_sec + r] *= sc;
+        }
+        const usize last = num_sec - 1u;
+        const f64 sc_last = gain * s_norm[last];
+        p[0 * num_sec + last] *= sc_last;
+        p[1 * num_sec + last] *= sc_last;
+        p[2 * num_sec + last] *= sc_last;
+    }
+
     return out;
 }
 
@@ -375,6 +450,11 @@ Result<SosResultF32> SosResultF32::with_embedded_gain(Allocator* alloc) const {
 }
 
 Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
+    return tf2sos(b, a, SosOrder::Up, SosScale::None, alloc);
+}
+
+Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, SosOrder order, SosScale scale,
+                         Allocator* alloc) {
     if (a.empty() || a[0] == c64(0.0, 0.0) || b.empty()) {
         return ErrorCode::InvalidArgument;
     }
@@ -389,10 +469,16 @@ Result<SosResult> tf2sos(ArrayRef<c64> b, ArrayRef<c64> a, Allocator* alloc) {
     const f64 gain = (b_lead / a[0]).real();
     KEEL_TRY_ASSIGN(const Array<c64> zeros, stem::poly::roots(b, scratch.allocator()));
     KEEL_TRY_ASSIGN(const Array<c64> poles, stem::poly::roots(a, scratch.allocator()));
-    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
+    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, order, scale, /*surplus_at_origin=*/false,
+                  alloc);
 }
 
 Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
+    return tf2sos(b, a, SosOrder::Up, SosScale::None, alloc);
+}
+
+Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, SosOrder order, SosScale scale,
+                         Allocator* alloc) {
     if (a.empty() || a[0] == 0.0 || b.empty()) {
         return ErrorCode::InvalidArgument;
     }
@@ -407,7 +493,8 @@ Result<SosResult> tf2sos(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
     const f64 gain = b_lead / a[0];
     KEEL_TRY_ASSIGN(const Array<c64> zeros, stem::poly::roots(b, scratch.allocator()));
     KEEL_TRY_ASSIGN(const Array<c64> poles, stem::poly::roots(a, scratch.allocator()));
-    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, /*surplus_at_origin=*/false, alloc);
+    return zp2sos(zeros.as_ref(), poles.as_ref(), gain, order, scale, /*surplus_at_origin=*/false,
+                  alloc);
 }
 
 Result<TfResult> sos2tf(MatRef<f64> sos, f64 gain, Allocator* alloc) {
@@ -509,6 +596,73 @@ Result<StateSpaceResult> tf2ss(ArrayRef<f64> b, ArrayRef<f64> a, Allocator* allo
     out.b[0] = 1.0;
     for (usize j = 0; j < order; ++j) {
         out.c[j] = bh[j + 1] - ah[j + 1] * d_val;
+    }
+    return out;
+}
+
+Result<SimoStateSpaceResult> tf2ss_simo(MatRef<f64> b, ArrayRef<f64> a, Allocator* alloc) {
+    const usize outputs = b.rows();
+    const usize nb_cols = b.cols();
+    if (outputs == 0u || nb_cols == 0u) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < outputs * nb_cols; ++i) {
+        if (!keel::is_finite(b.data()[i])) return ErrorCode::InvalidArgument;
+    }
+    for (usize i = 0u; i < a.size(); ++i) {
+        if (!keel::is_finite(a[i])) return ErrorCode::InvalidArgument;
+    }
+    usize a_start = 0u;
+    while (a_start + 1u < a.size() && a[a_start] == 0.0) ++a_start;
+    const ArrayRef<f64> a_s = a.slice(a_start);
+    if (a_s.empty() || keel::abs(a_s[0]) < 1e-15) return ErrorCode::InvalidArgument;
+
+    const usize na = a_s.size();
+    const f64 a0 = a_s[0];
+    const usize order = na - 1u;
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> ah(na, scratch.allocator());
+    for (usize i = 0u; i < na; ++i) ah[i] = a_s[i] / a0;
+
+    SimoStateSpaceResult out(alloc);
+    out.a = Array<f64>(order * order, 0.0, alloc);
+    out.b = Array<f64>(order, 0.0, alloc);
+    out.c = Array<f64>(outputs * order, 0.0, alloc);
+    out.d = Array<f64>(outputs, 0.0, alloc);
+    out.order = order;
+    out.outputs = outputs;
+
+    if (order > 0u) {
+        for (usize j = 0u; j < order; ++j) {
+            out.a[0u + j * order] = -ah[j + 1u];
+        }
+        for (usize i = 0u; i + 1u < order; ++i) {
+            out.a[(i + 1u) + i * order] = 1.0;
+        }
+        out.b[0u] = 1.0;
+    }
+
+    Array<f64> row_buf(nb_cols, 0.0, scratch.allocator());
+    Array<f64> bh(na, 0.0, scratch.allocator());
+    const f64* bd = b.data();
+    for (usize r = 0u; r < outputs; ++r) {
+        for (usize c = 0u; c < nb_cols; ++c) {
+            row_buf[c] = bd[r + c * outputs];
+        }
+        usize b_start = 0u;
+        while (b_start + 1u < nb_cols && row_buf[b_start] == 0.0) ++b_start;
+        const usize nb_eff = nb_cols - b_start;
+        if (nb_eff > na) {
+            return ErrorCode::InvalidArgument;
+        }
+        for (usize i = 0u; i < na; ++i) bh[i] = 0.0;
+        for (usize i = 0u; i < nb_eff; ++i) {
+            bh[na - nb_eff + i] = row_buf[b_start + i] / a0;
+        }
+        const f64 d_r = bh[0u];
+        out.d[r] = d_r;
+        for (usize j = 0u; j < order; ++j) {
+            out.c[r + j * outputs] = bh[j + 1u] - ah[j + 1u] * d_r;
+        }
     }
     return out;
 }
