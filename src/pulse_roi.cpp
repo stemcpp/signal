@@ -133,35 +133,129 @@ StateLevels compute_statelevels(ArrayRef<f64> x) noexcept {
         return {xmin, xmax};
     }
 
-    const f64 width = (xmax - xmin) / as<f64>(kHistBins);
     i32 hist[kHistBins]{};
+    const f64 dy = (xmax - xmin) / as<f64>(kHistBins);
+    f64 binlevels[kHistBins]{};
+    for (i32 b = 0; b < kHistBins; ++b) {
+        binlevels[b] = xmin + (as<f64>(b) + 0.5) * dy;
+    }
     for (usize i = 0; i < n; ++i) {
         if (!keel::is_finite(x[i])) continue;
-        i32 b = as<i32>((x[i] - xmin) / width);
-        if (b >= kHistBins) b = kHistBins - 1;
-        if (b < 0) b = 0;
+        const i32 raw = (dy == 0.0) ? 0 : (as<i32>(keel::ceil((x[i] - xmin) / dy)) - 1);
+        const i32 b = keel::clamp<i32>(raw, 0, kHistBins - 1);
         hist[b] += 1;
     }
 
-    const f64 mid = (xmin + xmax) * 0.5;
-    const i32 split_bin = as<i32>((mid - xmin) / width);
-    i32 low_bin = 0;
-    i32 high_bin = kHistBins - 1;
+    i32 i_first = -1;
+    i32 i_last = -1;
+    for (i32 b = 0; b < kHistBins; ++b) {
+        if (hist[b] > 0) {
+            if (i_first < 0) i_first = b;
+            i_last = b;
+        }
+    }
+    if (i_first < 0) return {xmin, xmax};
+    const i32 l_end = i_first + (i_last - i_first) / 2 + 1;
+    i32 low_bin = i_first;
+    i32 high_bin = (l_end <= i_last) ? l_end : i_last;
     i32 low_max = -1;
     i32 high_max = -1;
-    for (i32 b = 0; b < split_bin; ++b) {
+    for (i32 b = i_first; b < l_end; ++b) {
         if (hist[b] > low_max) {
             low_max = hist[b];
             low_bin = b;
         }
     }
-    for (i32 b = split_bin; b < kHistBins; ++b) {
+    for (i32 b = l_end; b <= i_last; ++b) {
         if (hist[b] > high_max) {
             high_max = hist[b];
             high_bin = b;
         }
     }
-    return {xmin + (as<f64>(low_bin) + 0.5) * width, xmin + (as<f64>(high_bin) + 0.5) * width};
+    return {binlevels[low_bin], binlevels[high_bin]};
+}
+
+Error build_pulse_time(usize nx, ArrayRef<f64> t_in, f64 fs, Array<f64>& t_out) {
+    if (!keel::is_finite(fs) || fs < 0.0) return ErrorCode::InvalidArgument;
+    if (!t_in.empty()) {
+        if (t_in.size() != nx) return ErrorCode::InvalidArgument;
+        for (usize i = 0; i < nx; ++i) {
+            if (!keel::is_finite(t_in[i])) return ErrorCode::InvalidArgument;
+            if (i > 0 && !(t_in[i] > t_in[i - 1u])) return ErrorCode::InvalidArgument;
+            t_out[i] = t_in[i];
+        }
+        return Error::ok();
+    }
+    if (fs > 0.0) {
+        for (usize i = 0; i < nx; ++i) t_out[i] = as<f64>(i) / fs;
+    } else {
+        for (usize i = 0; i < nx; ++i) t_out[i] = as<f64>(i + 1u);
+    }
+    return Error::ok();
+}
+
+Result<StateLevels> resolve_pulse_levels(ArrayRef<f64> x, const PulseOptions& opts, Allocator* alloc) {
+    if (x.empty()) return ErrorCode::InvalidArgument;
+    if (!keel::is_finite(opts.tolerance) || !(opts.tolerance > 0.0) || !(opts.tolerance < 50.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (opts.has_state_levels) {
+        if (!keel::is_finite(opts.low) || !keel::is_finite(opts.high) || !(opts.low < opts.high)) {
+            return ErrorCode::InvalidArgument;
+        }
+        return StateLevels{opts.low, opts.high};
+    }
+    KEEL_TRY_ASSIGN(const StateLevelsResult sr,
+                    statelevels_ext(x, 100, StateLevelMethod::Mode, false, 0.0, 0.0, alloc));
+    return sr.levels;
+}
+
+Array<Transition> find_state_transitions(ArrayRef<f64> x, f64 low, f64 high, f64 tol_pct,
+                                         Allocator* alloc) {
+    Array<Transition> out(alloc);
+    const usize n = x.size();
+    const f64 rng = high - low;
+    if (n < 2u || !(rng > 0.0)) return out;
+
+    const f64 tol = (tol_pct / 100.0) * rng;
+    const f64 low_hi = low + tol;
+    const f64 high_lo = high - tol;
+    i32 state = 0;
+    usize last_state_idx = 0u;
+    for (usize i = 0; i < n; ++i) {
+        const f64 v = x[i];
+        if (v <= low_hi) {
+            if (state == 1) out.push_back(Transition{-1, as<f64>(last_state_idx), as<f64>(i)});
+            state = -1;
+            last_state_idx = i;
+        } else if (v >= high_lo) {
+            if (state == -1) out.push_back(Transition{+1, as<f64>(last_state_idx), as<f64>(i)});
+            state = 1;
+            last_state_idx = i;
+        }
+    }
+    return out;
+}
+
+f64 interp_t_at(ArrayRef<f64> x, ArrayRef<f64> t, usize i, f64 level) noexcept {
+    const f64 a = x[i];
+    const f64 b = x[i + 1u];
+    if (a == b) return t[i];
+    return t[i] + (t[i + 1u] - t[i]) * (level - a) / (b - a);
+}
+
+f64 cross_level_in_span(ArrayRef<f64> x, ArrayRef<f64> t, usize i0, usize i1, f64 level,
+                        i32 dir) noexcept {
+    for (usize k = i0; k < i1 && k + 1u < x.size(); ++k) {
+        const f64 a = x[k];
+        const f64 b = x[k + 1u];
+        if (dir > 0) {
+            if (a <= level && b >= level && (a < level || b > level)) return interp_t_at(x, t, k, level);
+        } else {
+            if (a >= level && b <= level && (a > level || b < level)) return interp_t_at(x, t, k, level);
+        }
+    }
+    return t[i0];
 }
 
 } // namespace
@@ -364,6 +458,356 @@ Result<Array<f64>> dutycycle(ArrayRef<f64> x, Allocator* alloc) {
             const f64 width = crs[i + 1].idx - crs[i].idx;
             const f64 period = crs[i + 2].idx - crs[i].idx;
             if (period > 0.0) out.push_back(width / period);
+        }
+    }
+    return out;
+}
+
+Result<StateLevelsResult> statelevels_ext(ArrayRef<f64> x, i32 nbins, StateLevelMethod method,
+                                          bool has_bounds, f64 bound_lo, f64 bound_hi,
+                                          Allocator* alloc) {
+    if (x.empty() || nbins < 1) return ErrorCode::InvalidArgument;
+    f64 lo = bound_lo;
+    f64 hi = bound_hi;
+    if (has_bounds) {
+        if (!keel::is_finite(lo) || !keel::is_finite(hi) || !(lo < hi)) return ErrorCode::InvalidArgument;
+    } else {
+        bool have = false;
+        for (usize i = 0; i < x.size(); ++i) {
+            if (!keel::is_finite(x[i])) continue;
+            if (!have) { lo = x[i]; hi = x[i]; have = true; }
+            else { lo = keel::min(lo, x[i]); hi = keel::max(hi, x[i]); }
+        }
+        if (!have) return ErrorCode::InvalidArgument;
+    }
+
+    const usize nb = as<usize>(nbins);
+    Array<f64> hist(nb, 0.0, alloc);
+    Array<f64> binlevels(nb, 0.0, alloc);
+    const f64 dy = (hi - lo) / as<f64>(nbins);
+    for (usize b = 0; b < nb; ++b) {
+        binlevels[b] = lo + (as<f64>(b) + 0.5) * dy;
+    }
+    for (usize i = 0; i < x.size(); ++i) {
+        const f64 v = x[i];
+        if (!keel::is_finite(v) || v < lo || v > hi) continue;
+        const i32 raw = (dy == 0.0) ? 0 : (as<i32>(keel::ceil((v - lo) / dy)) - 1);
+        const usize idx = as<usize>(keel::clamp<i32>(raw, 0, nbins - 1));
+        hist[idx] += 1.0;
+    }
+
+    if (!(hi > lo)) {
+        return StateLevelsResult{{lo, hi}, keel::move(hist), keel::move(binlevels)};
+    }
+    i64 i_first = -1;
+    i64 i_last = -1;
+    for (usize b = 0; b < nb; ++b) {
+        if (hist[b] > 0.0) {
+            if (i_first < 0) i_first = as<i64>(b);
+            i_last = as<i64>(b);
+        }
+    }
+    if (i_first < 0) {
+        return StateLevelsResult{{lo, hi}, keel::move(hist), keel::move(binlevels)};
+    }
+    const usize uf = as<usize>(i_first);
+    const usize ul = as<usize>(i_last);
+    const usize l_end = uf + (ul - uf) / 2u + 1u;
+    const usize h_beg = (l_end <= ul) ? l_end : ul;
+    const usize h_end = ul + 1u;
+
+    auto sub_level = [&](usize beg, usize end) noexcept -> f64 {
+        if (method == StateLevelMethod::Mean) {
+            f64 wsum = 0.0, csum = 0.0;
+            for (usize b = beg; b < end; ++b) {
+                wsum += hist[b] * binlevels[b];
+                csum += hist[b];
+            }
+            return (csum > 0.0) ? (wsum / csum) : binlevels[beg];
+        }
+        usize best = beg;
+        f64 bval = -1.0;
+        for (usize b = beg; b < end; ++b) {
+            if (hist[b] > bval) { bval = hist[b]; best = b; }
+        }
+        return binlevels[best];
+    };
+
+    const StateLevels lv{sub_level(uf, l_end), sub_level(h_beg, h_end)};
+    return StateLevelsResult{lv, keel::move(hist), keel::move(binlevels)};
+}
+
+Result<MidCrossResult> midcross_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, const PulseOptions& opts,
+                                    Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const StateLevels lh, resolve_pulse_levels(x, opts, alloc));
+    if (!keel::is_finite(opts.mid_pct) || !(opts.mid_pct > opts.tolerance) ||
+        !(opts.mid_pct < 100.0 - opts.tolerance)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(x.size(), 0.0, scratch.allocator());
+    KEEL_TRY(build_pulse_time(x.size(), t, fs, tv));
+    const Array<Transition> trs =
+        find_state_transitions(x, lh.low, lh.high, opts.tolerance, scratch.allocator());
+    const f64 midlev = lh.low + (opts.mid_pct / 100.0) * (lh.high - lh.low);
+    Array<f64> crossings(alloc);
+    for (usize k = 0; k < trs.size(); ++k) {
+        const usize i0 = as<usize>(trs[k].start_idx);
+        const usize i1 = as<usize>(trs[k].end_idx);
+        crossings.push_back(cross_level_in_span(x, tv.as_ref(), i0, i1, midlev, trs[k].sign));
+    }
+    return MidCrossResult{keel::move(crossings), midlev};
+}
+
+Result<RiseFallResult> risetime_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, bool rising,
+                                    const PulseOptions& opts, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const StateLevels lh, resolve_pulse_levels(x, opts, alloc));
+    if (!keel::is_finite(opts.pct_low) || !keel::is_finite(opts.pct_high) ||
+        !(opts.pct_low > opts.tolerance) || !(opts.pct_low < opts.pct_high) ||
+        !(opts.pct_high < 100.0 - opts.tolerance)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(x.size(), 0.0, scratch.allocator());
+    KEEL_TRY(build_pulse_time(x.size(), t, fs, tv));
+    const Array<Transition> trs =
+        find_state_transitions(x, lh.low, lh.high, opts.tolerance, scratch.allocator());
+    const f64 rng = lh.high - lh.low;
+    const f64 ll = lh.low + (opts.pct_low / 100.0) * rng;
+    const f64 ul = lh.low + (opts.pct_high / 100.0) * rng;
+    RiseFallResult out{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc), ll, ul};
+    for (usize k = 0; k < trs.size(); ++k) {
+        if (rising && trs[k].sign <= 0) continue;
+        if (!rising && trs[k].sign >= 0) continue;
+        const usize i0 = as<usize>(trs[k].start_idx);
+        const usize i1 = as<usize>(trs[k].end_idx);
+        const f64 lt = cross_level_in_span(x, tv.as_ref(), i0, i1, ll, trs[k].sign);
+        const f64 ut = cross_level_in_span(x, tv.as_ref(), i0, i1, ul, trs[k].sign);
+        out.dur.push_back(rising ? (ut - lt) : (lt - ut));
+        out.lt.push_back(lt);
+        out.ut.push_back(ut);
+    }
+    return out;
+}
+
+Result<RiseFallResult> slewrate_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, const PulseOptions& opts,
+                                    Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const StateLevels lh, resolve_pulse_levels(x, opts, alloc));
+    if (!keel::is_finite(opts.pct_low) || !keel::is_finite(opts.pct_high) ||
+        !(opts.pct_low > opts.tolerance) || !(opts.pct_low < opts.pct_high) ||
+        !(opts.pct_high < 100.0 - opts.tolerance)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(x.size(), 0.0, scratch.allocator());
+    KEEL_TRY(build_pulse_time(x.size(), t, fs, tv));
+    const Array<Transition> trs =
+        find_state_transitions(x, lh.low, lh.high, opts.tolerance, scratch.allocator());
+    const f64 rng = lh.high - lh.low;
+    const f64 ll = lh.low + (opts.pct_low / 100.0) * rng;
+    const f64 ul = lh.low + (opts.pct_high / 100.0) * rng;
+    RiseFallResult out{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc), ll, ul};
+    for (usize k = 0; k < trs.size(); ++k) {
+        const i32 dir = trs[k].sign;
+        const usize i0 = as<usize>(trs[k].start_idx);
+        const usize i1 = as<usize>(trs[k].end_idx);
+        const f64 lt = cross_level_in_span(x, tv.as_ref(), i0, i1, ll, dir);
+        const f64 ut = cross_level_in_span(x, tv.as_ref(), i0, i1, ul, dir);
+        const f64 dur = (dir > 0) ? (ut - lt) : (lt - ut);
+        out.dur.push_back((dur > 0.0) ? (as<f64>(dir) * (ul - ll) / dur) : 0.0);
+        out.lt.push_back(lt);
+        out.ut.push_back(ut);
+    }
+    return out;
+}
+
+namespace {
+Result<ShootResult> shoot_ext_impl(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, bool is_over,
+                                   const PulseOptions& opts, Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const StateLevels lh, resolve_pulse_levels(x, opts, alloc));
+    if (!keel::is_finite(opts.pct_low) || !keel::is_finite(opts.pct_high) ||
+        !(opts.pct_low > opts.tolerance) || !(opts.pct_low < opts.pct_high) ||
+        !(opts.pct_high < 100.0 - opts.tolerance) ||
+        !keel::is_finite(opts.seek_factor) || !(opts.seek_factor > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(x.size(), 0.0, scratch.allocator());
+    KEEL_TRY(build_pulse_time(x.size(), t, fs, tv));
+    const Array<Transition> trs =
+        find_state_transitions(x, lh.low, lh.high, opts.tolerance, scratch.allocator());
+    const f64 rng = lh.high - lh.low;
+    const f64 ll = lh.low + (opts.pct_low / 100.0) * rng;
+    const f64 ul = lh.low + (opts.pct_high / 100.0) * rng;
+    ShootResult out{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc)};
+    const usize nx = x.size();
+    for (usize k = 0; k < trs.size(); ++k) {
+        const i32 dir = trs[k].sign;
+        const usize i0 = as<usize>(trs[k].start_idx);
+        const usize i1 = as<usize>(trs[k].end_idx);
+        const f64 lt = cross_level_in_span(x, tv.as_ref(), i0, i1, ll, dir);
+        const f64 ut = cross_level_in_span(x, tv.as_ref(), i0, i1, ul, dir);
+        const f64 dur = keel::abs(ut - lt);
+        usize w_beg = i1;
+        usize w_end = nx;
+        f64 ref_lvl = lh.high;
+        if (opts.region == PulseRegion::Postshoot) {
+            const f64 t_next = (k + 1u < trs.size()) ? tv[as<usize>(trs[k + 1u].start_idx)] : tv[nx - 1u];
+            const f64 t_lim = keel::min(tv[i1] + opts.seek_factor * dur, t_next);
+            w_beg = i1;
+            usize j = i1;
+            while (j < nx && tv[j] <= t_lim) ++j;
+            w_end = j;
+            ref_lvl = (dir > 0) ? lh.high : lh.low;
+        } else {
+            const f64 t_prev = (k > 0u) ? tv[as<usize>(trs[k - 1u].end_idx)] : tv[0];
+            const f64 t_lim = keel::max(tv[i0] - opts.seek_factor * dur, t_prev);
+            usize j = i0;
+            while (j > 0u && tv[j - 1u] >= t_lim) --j;
+            w_beg = j;
+            w_end = i0 + 1u;
+            ref_lvl = (dir > 0) ? lh.low : lh.high;
+        }
+        if (w_beg >= w_end) continue;
+        usize best = w_beg;
+        for (usize j = w_beg + 1u; j < w_end; ++j) {
+            if (is_over ? (x[j] > x[best]) : (x[j] < x[best])) best = j;
+        }
+        const f64 pct = is_over ? (100.0 * (x[best] - ref_lvl) / rng)
+                                : (100.0 * (ref_lvl - x[best]) / rng);
+        out.pct.push_back(pct);
+        out.lev.push_back(x[best]);
+        out.inst.push_back(tv[best]);
+    }
+    return out;
+}
+} // namespace
+
+Result<ShootResult> overshoot_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, const PulseOptions& opts,
+                                  Allocator* alloc) {
+    return shoot_ext_impl(x, t, fs, true, opts, alloc);
+}
+
+Result<ShootResult> undershoot_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, const PulseOptions& opts,
+                                   Allocator* alloc) {
+    return shoot_ext_impl(x, t, fs, false, opts, alloc);
+}
+
+Result<SettlingResult> settlingtime_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, f64 d,
+                                        const PulseOptions& opts, Allocator* alloc) {
+    if (!keel::is_finite(d) || !(d > 0.0)) return ErrorCode::InvalidArgument;
+    KEEL_TRY_ASSIGN(const StateLevels lh, resolve_pulse_levels(x, opts, alloc));
+    if (!keel::is_finite(opts.mid_pct) || !(opts.mid_pct > opts.tolerance) ||
+        !(opts.mid_pct < 100.0 - opts.tolerance)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(x.size(), 0.0, scratch.allocator());
+    KEEL_TRY(build_pulse_time(x.size(), t, fs, tv));
+    const Array<Transition> trs =
+        find_state_transitions(x, lh.low, lh.high, opts.tolerance, scratch.allocator());
+    const f64 rng = lh.high - lh.low;
+    const f64 tol_abs = (opts.tolerance / 100.0) * rng;
+    const f64 midlev = lh.low + (opts.mid_pct / 100.0) * rng;
+    SettlingResult out{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc)};
+    const usize nx = x.size();
+    for (usize k = 0; k < trs.size(); ++k) {
+        const i32 dir = trs[k].sign;
+        const usize i0 = as<usize>(trs[k].start_idx);
+        const usize i1 = as<usize>(trs[k].end_idx);
+        const f64 t_mid = cross_level_in_span(x, tv.as_ref(), i0, i1, midlev, dir);
+        const f64 dest = (dir > 0) ? lh.high : lh.low;
+        const f64 lo_b = dest - tol_abs;
+        const f64 hi_b = dest + tol_abs;
+        usize start_idx = 0u;
+        while (start_idx < nx && !(tv[start_idx] > t_mid)) ++start_idx;
+        const usize end_idx =
+            (k + 1u < trs.size()) ? as<usize>(trs[k + 1u].start_idx) : (nx - 1u);
+
+        bool found = false;
+        f64 res_s = kNaN, res_lev = kNaN, res_inst = kNaN;
+        usize idx = start_idx;
+        while (idx <= end_idx) {
+            if (x[idx] >= lo_b && x[idx] <= hi_b) {
+                const usize run_beg = idx;
+                while (idx < end_idx && x[idx + 1u] >= lo_b && x[idx + 1u] <= hi_b) ++idx;
+                const usize run_end = idx;
+                f64 t_enter = tv[run_beg];
+                f64 lev_enter = x[run_beg];
+                if (run_beg > 0u && (x[run_beg - 1u] < lo_b || x[run_beg - 1u] > hi_b)) {
+                    const f64 bnd = (x[run_beg - 1u] < lo_b) ? lo_b : hi_b;
+                    t_enter = interp_t_at(x, tv.as_ref(), run_beg - 1u, bnd);
+                    lev_enter = bnd;
+                }
+                f64 t_exit = tv[end_idx];
+                if (run_end < end_idx) {
+                    const f64 bnd_ex = (x[run_end + 1u] < lo_b) ? lo_b : hi_b;
+                    t_exit = interp_t_at(x, tv.as_ref(), run_end, bnd_ex);
+                }
+                if ((t_exit - t_enter) >= d) {
+                    res_s = t_enter - t_mid;
+                    res_lev = lev_enter;
+                    res_inst = t_enter;
+                    found = true;
+                    break;
+                }
+            }
+            ++idx;
+        }
+        keel::unused(found);
+        out.s.push_back(res_s);
+        out.slev.push_back(res_lev);
+        out.sinst.push_back(res_inst);
+    }
+    return out;
+}
+
+Result<PulseTimingResult> pulse_timing_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs,
+                                           PulseTimingKind kind, const PulseOptions& opts,
+                                           Allocator* alloc) {
+    KEEL_TRY_ASSIGN(const StateLevels lh, resolve_pulse_levels(x, opts, alloc));
+    if (!keel::is_finite(opts.mid_pct) || !(opts.mid_pct > opts.tolerance) ||
+        !(opts.mid_pct < 100.0 - opts.tolerance)) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> tv(x.size(), 0.0, scratch.allocator());
+    KEEL_TRY(build_pulse_time(x.size(), t, fs, tv));
+    const Array<Transition> trs =
+        find_state_transitions(x, lh.low, lh.high, opts.tolerance, scratch.allocator());
+    const f64 midlev = lh.low + (opts.mid_pct / 100.0) * (lh.high - lh.low);
+    const usize nc = trs.size();
+    Array<f64> crs(nc, 0.0, scratch.allocator());
+    Array<i32> dirs(nc, 0, scratch.allocator());
+    for (usize k = 0; k < nc; ++k) {
+        dirs[k] = trs[k].sign;
+        crs[k] = cross_level_in_span(x, tv.as_ref(), as<usize>(trs[k].start_idx),
+                                     as<usize>(trs[k].end_idx), midlev, dirs[k]);
+    }
+
+    PulseTimingResult out{Array<f64>(alloc), Array<f64>(alloc), Array<f64>(alloc),
+                          Array<f64>(alloc), midlev};
+    const i32 want_dir = (opts.polarity == PulsePolarity::Positive) ? +1 : -1;
+    if (kind == PulseTimingKind::Width) {
+        for (usize k = 0; k + 1u < nc; ++k) {
+            if (dirs[k] == want_dir && dirs[k + 1u] == -want_dir) {
+                out.val.push_back(crs[k + 1u] - crs[k]);
+                out.initcross.push_back(crs[k]);
+                out.finalcross.push_back(crs[k + 1u]);
+            }
+        }
+    } else {
+        for (usize k = 0; k + 2u < nc; ++k) {
+            if (dirs[k] == want_dir && dirs[k + 1u] == -want_dir && dirs[k + 2u] == want_dir) {
+                const f64 c0 = crs[k], c1 = crs[k + 1u], c2 = crs[k + 2u];
+                const f64 v = (kind == PulseTimingKind::Period)
+                    ? (c2 - c0)
+                    : ((kind == PulseTimingKind::Sep) ? (c2 - c1) : ((c1 - c0) / (c2 - c0)));
+                out.val.push_back(v);
+                out.initcross.push_back(c0);
+                out.finalcross.push_back(c1);
+                out.nextcross.push_back(c2);
+            }
         }
     }
     return out;

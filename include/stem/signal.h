@@ -1900,6 +1900,84 @@ struct StateLevels {
     f64 high = 0.0;
 };
 
+enum class StateLevelMethod : u8 { Mode = 0, Mean = 1 };
+enum class PulseRegion : u8 { Postshoot = 0, Preshoot = 1 };
+enum class PulsePolarity : u8 { Positive = 0, Negative = 1 };
+enum class PulseTimingKind : u8 { Width = 0, Period = 1, Sep = 2, DutyCycle = 3 };
+
+struct StateLevelsResult {
+    StateLevels levels;
+    Array<f64> hist;
+    Array<f64> binlevels;
+
+    StateLevelsResult() noexcept = default;
+    explicit StateLevelsResult(Allocator* alloc) noexcept : hist(alloc), binlevels(alloc) {}
+    StateLevelsResult(StateLevels lv, Array<f64> h, Array<f64> b) noexcept
+        : levels(lv), hist(keel::move(h)), binlevels(keel::move(b)) {}
+};
+
+struct PulseOptions {
+    bool has_state_levels = false;
+    f64 low = 0.0;
+    f64 high = 0.0;
+    f64 tolerance = 2.0;
+    f64 pct_low = 10.0;
+    f64 pct_high = 90.0;
+    f64 mid_pct = 50.0;
+    PulseRegion region = PulseRegion::Postshoot;
+    f64 seek_factor = 3.0;
+    PulsePolarity polarity = PulsePolarity::Positive;
+};
+
+struct MidCrossResult {
+    Array<f64> crossings;
+    f64 midlev = 0.0;
+
+    MidCrossResult() noexcept = default;
+    explicit MidCrossResult(Allocator* alloc) noexcept : crossings(alloc) {}
+    MidCrossResult(Array<f64> c, f64 m) noexcept : crossings(keel::move(c)), midlev(m) {}
+};
+
+struct ShootResult {
+    Array<f64> pct;
+    Array<f64> lev;
+    Array<f64> inst;
+
+    ShootResult() noexcept = default;
+    explicit ShootResult(Allocator* alloc) noexcept : pct(alloc), lev(alloc), inst(alloc) {}
+    ShootResult(Array<f64> p, Array<f64> l, Array<f64> i) noexcept
+        : pct(keel::move(p)), lev(keel::move(l)), inst(keel::move(i)) {}
+};
+
+struct SettlingResult {
+    Array<f64> s;
+    Array<f64> slev;
+    Array<f64> sinst;
+
+    SettlingResult() noexcept = default;
+    explicit SettlingResult(Allocator* alloc) noexcept : s(alloc), slev(alloc), sinst(alloc) {}
+    SettlingResult(Array<f64> s_in, Array<f64> l_in, Array<f64> i_in) noexcept
+        : s(keel::move(s_in)), slev(keel::move(l_in)), sinst(keel::move(i_in)) {}
+};
+
+struct PulseTimingResult {
+    Array<f64> val;
+    Array<f64> initcross;
+    Array<f64> finalcross;
+    Array<f64> nextcross;
+    f64 midlev = 0.0;
+
+    PulseTimingResult() noexcept = default;
+    explicit PulseTimingResult(Allocator* alloc) noexcept
+        : val(alloc), initcross(alloc), finalcross(alloc), nextcross(alloc) {}
+    PulseTimingResult(Array<f64> v, Array<f64> ic, Array<f64> fc, Array<f64> nc, f64 m) noexcept
+        : val(keel::move(v)),
+          initcross(keel::move(ic)),
+          finalcross(keel::move(fc)),
+          nextcross(keel::move(nc)),
+          midlev(m) {}
+};
+
 struct RiseFallResult {
     Array<f64> dur;
     Array<f64> lt;
@@ -1932,6 +2010,27 @@ struct SigRoi {
 [[nodiscard]] Result<Array<f64>> pulseperiod(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<f64>> pulsesep(ArrayRef<f64> x, f64 fs, Allocator* alloc = nullptr);
 [[nodiscard]] Result<Array<f64>> dutycycle(ArrayRef<f64> x, Allocator* alloc = nullptr);
+
+// IEEE-181 extended pulse & transition metrics (supporting 1-based default t, Fs, explicit t, and NV options).
+[[nodiscard]] Result<StateLevelsResult> statelevels_ext(ArrayRef<f64> x, i32 nbins = 100,
+                                                        StateLevelMethod method = StateLevelMethod::Mode,
+                                                        bool has_bounds = false, f64 bound_lo = 0.0,
+                                                        f64 bound_hi = 0.0, Allocator* alloc = nullptr);
+[[nodiscard]] Result<MidCrossResult> midcross_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs,
+                                                  const PulseOptions& opts, Allocator* alloc = nullptr);
+[[nodiscard]] Result<RiseFallResult> risetime_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, bool rising,
+                                                  const PulseOptions& opts, Allocator* alloc = nullptr);
+[[nodiscard]] Result<RiseFallResult> slewrate_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs,
+                                                  const PulseOptions& opts, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ShootResult> overshoot_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs,
+                                                const PulseOptions& opts, Allocator* alloc = nullptr);
+[[nodiscard]] Result<ShootResult> undershoot_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs,
+                                                 const PulseOptions& opts, Allocator* alloc = nullptr);
+[[nodiscard]] Result<SettlingResult> settlingtime_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs, f64 d,
+                                                      const PulseOptions& opts, Allocator* alloc = nullptr);
+[[nodiscard]] Result<PulseTimingResult> pulse_timing_ext(ArrayRef<f64> x, ArrayRef<f64> t, f64 fs,
+                                                         PulseTimingKind kind, const PulseOptions& opts,
+                                                         Allocator* alloc = nullptr);
 
 // Signal ROI utilities (0-based inclusive [start, end] pairs).
 [[nodiscard]] Result<Array<SigRoi>> binmask2sigroi(ByteRef mask, Allocator* alloc = nullptr);
