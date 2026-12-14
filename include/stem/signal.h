@@ -235,6 +235,14 @@ struct SosResultF32;
                                       usize sig_len, usize n_sig, ArrayRef<c64> zi,
                                       MutArrayRef<c64> y, MutArrayRef<c64> zf = {},
                                       Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t_bno(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x,
+                                    usize b_inner, usize sig_len, usize o_outer,
+                                    ArrayRef<f64> zi, MutArrayRef<f64> y,
+                                    MutArrayRef<f64> zf = {}, Allocator* alloc = nullptr);
+[[nodiscard]] Error filter_df2t_bno(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x,
+                                    usize b_inner, usize sig_len, usize o_outer,
+                                    ArrayRef<c64> zi, MutArrayRef<c64> y,
+                                    MutArrayRef<c64> zf = {}, Allocator* alloc = nullptr);
 
 // Single biquad section DF2T recurrence with zero initial state (`y.size() >= x.size()`).
 [[nodiscard]] Error biquad_df2t(f64 b0, f64 b1, f64 b2, f64 a1, f64 a2, ArrayRef<f64> x,

@@ -1327,6 +1327,52 @@ Error filter_df2t_batch_impl(ArrayRef<T> b, ArrayRef<T> a, ArrayRef<T> x, usize 
     return Error::ok();
 }
 
+template <typename T>
+Error filter_df2t_bno_impl(ArrayRef<T> b, ArrayRef<T> a, ArrayRef<T> x,
+                           usize b_inner, usize sig_len, usize o_outer,
+                           ArrayRef<T> zi, MutArrayRef<T> y, MutArrayRef<T> zf,
+                           Allocator* alloc) {
+    const usize n_sig = b_inner * o_outer;
+    if (x.empty() || b_inner <= 1u) {
+        return filter_df2t_batch_impl(b, a, x, sig_len, n_sig, zi, y, zf, alloc);
+    }
+    if (b.empty() || a.empty()) return ErrorCode::InvalidArgument;
+    if (a[0] == zero_val<T>()) return ErrorCode::Singular;
+    const usize state_len = keel::max(b.size(), a.size()) - 1u;
+    if (x.size() < n_sig * sig_len || y.size() < n_sig * sig_len) return ErrorCode::InvalidArgument;
+    if (!zf.empty() && state_len > 0u) {
+        keel::fill_n(zf.data(), keel::min(zf.size(), state_len * n_sig), zero_val<T>());
+    }
+    if (sig_len == 0u || o_outer == 0u) return Error::ok();
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<T> in_fib(sig_len, scratch.allocator());
+    Array<T> out_fib(sig_len, scratch.allocator());
+    const bool has_zi = !zi.empty();
+    const bool per_sig_zi = has_zi && state_len > 0u && n_sig > 1u && zi.size() == state_len * n_sig;
+    for (usize o = 0u; o < o_outer; ++o) {
+        const usize o_base = o * sig_len * b_inner;
+        for (usize b_idx = 0u; b_idx < b_inner; ++b_idx) {
+            const usize s = b_idx + o * b_inner;
+            for (usize k = 0u; k < sig_len; ++k) {
+                in_fib[k] = x[o_base + k * b_inner + b_idx];
+            }
+            const ArrayRef<T> zi_sub = has_zi
+                ? (per_sig_zi ? zi.slice(s * state_len, state_len) : zi)
+                : ArrayRef<T>{};
+            const MutArrayRef<T> zf_sub = (!zf.empty() && state_len > 0u)
+                ? zf.slice(s * state_len, state_len)
+                : MutArrayRef<T>{};
+            KEEL_TRY(filter_df2t_batch_impl(b, a, in_fib.as_ref(), sig_len, 1u, zi_sub,
+                                            out_fib.as_mut_ref(), zf_sub, scratch.allocator()));
+            for (usize k = 0u; k < sig_len; ++k) {
+                y[o_base + k * b_inner + b_idx] = out_fib[k];
+            }
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace
 
 Error filter_df2t_batch(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x, usize sig_len,
@@ -1339,6 +1385,18 @@ Error filter_df2t_batch(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x, usize
                         usize n_sig, ArrayRef<c64> zi, MutArrayRef<c64> y, MutArrayRef<c64> zf,
                         Allocator* alloc) {
     return filter_df2t_batch_impl(b, a, x, sig_len, n_sig, zi, y, zf, alloc);
+}
+
+Error filter_df2t_bno(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> x, usize b_inner,
+                      usize sig_len, usize o_outer, ArrayRef<f64> zi, MutArrayRef<f64> y,
+                      MutArrayRef<f64> zf, Allocator* alloc) {
+    return filter_df2t_bno_impl(b, a, x, b_inner, sig_len, o_outer, zi, y, zf, alloc);
+}
+
+Error filter_df2t_bno(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<c64> x, usize b_inner,
+                      usize sig_len, usize o_outer, ArrayRef<c64> zi, MutArrayRef<c64> y,
+                      MutArrayRef<c64> zf, Allocator* alloc) {
+    return filter_df2t_bno_impl(b, a, x, b_inner, sig_len, o_outer, zi, y, zf, alloc);
 }
 
 } // namespace stem::signal
