@@ -2254,4 +2254,395 @@ Result<StateSpaceResult> besself_ss(i32 n, ArrayRef<f64> wn, FilterType ftype, b
     return finish_iir_ss(proto, wn, ftype, analog, alloc);
 }
 
+namespace {
+
+void francis_schur_4x4_angles(const f64 a4[5], f64& ang0_out, f64& ang1_out) noexcept {
+    f64 h[4][4]{};
+    const f64 a0 = (a4[0] != 0.0) ? a4[0] : 1.0;
+    h[0][0] = -a4[1] / a0; h[0][1] = -a4[2] / a0; h[0][2] = -a4[3] / a0; h[0][3] = -a4[4] / a0;
+    h[1][0] = 1.0;
+    h[2][1] = 1.0;
+    h[3][2] = 1.0;
+
+    constexpr f64 eps = 2.220446049250313e-16;
+    constexpr i32 n = 4;
+    i32 i = n - 1;
+    while (i >= 0) {
+        if (i == 0) {
+            i -= 1;
+            continue;
+        }
+        bool converged = false;
+        for (i32 its = 0; its <= 30; ++its) {
+            i32 k_def = i;
+            while (k_def > 0) {
+                f64 tst = keel::abs(h[k_def - 1][k_def - 1]) + keel::abs(h[k_def][k_def]);
+                if (tst == 0.0) {
+                    for (i32 r = 0; r <= i; ++r) {
+                        for (i32 c = 0; c <= i; ++c) tst += keel::abs(h[r][c]);
+                    }
+                }
+                if (keel::abs(h[k_def][k_def - 1]) <= eps * tst) break;
+                --k_def;
+            }
+            const i32 l_act = k_def;
+            if (l_act > 0) h[l_act][l_act - 1] = 0.0;
+            if (l_act >= i - 1) {
+                i = l_act - 1;
+                converged = true;
+                break;
+            }
+            f64 h11 = 0.0, h12 = 0.0, h21 = 0.0, h22 = 0.0;
+            if (its == 10) {
+                const f64 s = keel::abs(h[l_act + 1][l_act]) + keel::abs(h[l_act + 2][l_act + 1]);
+                h11 = 0.75 * s + h[l_act][l_act]; h22 = h11;
+                h12 = -0.4375 * s; h21 = s;
+            } else if (its == 20) {
+                const f64 s = keel::abs(h[i][i - 1]) + keel::abs(h[i - 1][i - 2]);
+                h11 = 0.75 * s + h[i][i]; h22 = h11;
+                h12 = -0.4375 * s; h21 = s;
+            } else {
+                h11 = h[i - 1][i - 1]; h21 = h[i][i - 1]; h12 = h[i - 1][i]; h22 = h[i][i];
+            }
+            f64 rt1r = 0.0, rt1i = 0.0, rt2r = 0.0, rt2i = 0.0;
+            const f64 s = keel::abs(h11) + keel::abs(h12) + keel::abs(h21) + keel::abs(h22);
+            if (s != 0.0) {
+                h11 /= s; h12 /= s; h21 /= s; h22 /= s;
+                const f64 tr = (h11 + h22) * 0.5;
+                const f64 det = (h11 - tr) * (h22 - tr) - h12 * h21;
+                const f64 rtdisc = keel::sqrt(keel::abs(det));
+                if (det >= 0.0) {
+                    rt1r = tr * s; rt2r = rt1r;
+                    rt1i = rtdisc * s; rt2i = -rt1i;
+                } else {
+                    const f64 r1 = tr + rtdisc;
+                    const f64 r2 = tr - rtdisc;
+                    rt1r = (keel::abs(r1 - h22) <= keel::abs(r2 - h22)) ? (r1 * s) : (r2 * s);
+                    rt2r = rt1r;
+                }
+            }
+            i32 m = i - 2;
+            f64 v0 = 0.0, v1 = 0.0, v2 = 0.0;
+            while (m >= l_act) {
+                const f64 h22s = h[m + 1][m + 1], h11s = h[m][m], h21s = h[m + 1][m];
+                const f64 s2 = keel::abs(h11s - rt2r) + keel::abs(rt2i) + keel::abs(h21s);
+                if (s2 == 0.0) {
+                    v0 = 0.0; v1 = 0.0; v2 = 0.0; break;
+                }
+                const f64 h21s_sc = h21s / s2;
+                v0 = h21s_sc * h[m][m + 1] + (h11s - rt1r) * ((h11s - rt2r) / s2) - rt1i * (rt2i / s2);
+                v1 = h21s_sc * (h11s + h22s - rt1r - rt2r);
+                v2 = h21s_sc * h[m + 2][m + 1];
+                const f64 sv = keel::abs(v0) + keel::abs(v1) + keel::abs(v2);
+                if (sv == 0.0) break;
+                v0 /= sv; v1 /= sv; v2 /= sv;
+                if (m == l_act) break;
+                const f64 tstsum = keel::abs(v0) * (keel::abs(h[m - 1][m - 1]) + keel::abs(h11s) + keel::abs(h22s));
+                if (keel::abs(h[m][m - 1]) * (keel::abs(v1) + keel::abs(v2)) <= eps * tstsum) break;
+                --m;
+            }
+            for (i32 k = m; k < i; ++k) {
+                const i32 nr = keel::min(3, i - k + 1);
+                f64 v[3] = {(k > m) ? h[k][k - 1] : v0,
+                            (k > m) ? ((nr >= 2) ? h[k + 1][k - 1] : 0.0) : ((nr >= 2) ? v1 : 0.0),
+                            (k > m) ? ((nr >= 3) ? h[k + 2][k - 1] : 0.0) : ((nr >= 3) ? v2 : 0.0)};
+                f64 nrm = 0.0;
+                for (i32 r = 0; r < nr; ++r) nrm += v[r] * v[r];
+                nrm = keel::sqrt(nrm);
+                if (nrm > 0.0) {
+                    v[0] += (v[0] >= 0.0) ? nrm : -nrm;
+                    f64 vn = 0.0;
+                    for (i32 r = 0; r < nr; ++r) vn += v[r] * v[r];
+                    vn = keel::sqrt(vn);
+                    if (vn > 0.0) {
+                        for (i32 r = 0; r < nr; ++r) v[r] /= vn;
+                        if (k > m) {
+                            f64 dot = 0.0;
+                            for (i32 r = 0; r < nr; ++r) dot += v[r] * h[k + r][k - 1];
+                            h[k][k - 1] -= 2.0 * v[0] * dot;
+                            for (i32 r = 1; r < nr; ++r) h[k + r][k - 1] = 0.0;
+                        } else if (m > l_act) {
+                            h[k][k - 1] = -h[k][k - 1];
+                        }
+                        for (i32 j = k; j < n; ++j) {
+                            f64 dot = 0.0;
+                            for (i32 r = 0; r < nr; ++r) dot += v[r] * h[k + r][j];
+                            for (i32 r = 0; r < nr; ++r) h[k + r][j] -= 2.0 * v[r] * dot;
+                        }
+                        const i32 rmax = keel::min(k + 4, i + 1);
+                        for (i32 row = 0; row < rmax; ++row) {
+                            f64 dot = 0.0;
+                            for (i32 r = 0; r < nr; ++r) dot += h[row][k + r] * v[r];
+                            for (i32 r = 0; r < nr; ++r) h[row][k + r] -= 2.0 * dot * v[r];
+                        }
+                    }
+                }
+            }
+        }
+        if (!converged) break;
+    }
+
+    f64 angs[4]{};
+    usize acnt = 0u;
+    i32 idx = 0;
+    while (idx < 4) {
+        if (idx < 3 && keel::abs(h[idx + 1][idx]) > eps * (keel::abs(h[idx][idx]) + keel::abs(h[idx + 1][idx + 1]))) {
+            const f64 a = h[idx][idx], b = h[idx][idx + 1], c = h[idx + 1][idx], d = h[idx + 1][idx + 1];
+            const f64 tr = a + d;
+            const f64 disc = tr * tr - 4.0 * (a * d - b * c);
+            if (disc < 0.0 && acnt < 4u) {
+                angs[acnt++] = keel::atan2(0.5 * keel::sqrt(-disc), 0.5 * tr);
+            }
+            idx += 2;
+        } else {
+            ++idx;
+        }
+    }
+    ang0_out = (acnt >= 1u) ? angs[0] : 0.0;
+    ang1_out = (acnt >= 2u) ? angs[1] : 0.0;
+}
+
+f64 biquad_angle_key(const f64 c[3]) noexcept {
+    return c[1] / keel::sqrt(keel::max(c[2], 1e-300));
+}
+
+void write_sos_row(f64* dst, usize l_rows, usize r_idx, const f64 b[3], const f64 a[3]) noexcept {
+    dst[0u * l_rows + r_idx] = b[0];
+    dst[1u * l_rows + r_idx] = b[1];
+    dst[2u * l_rows + r_idx] = b[2];
+    dst[3u * l_rows + r_idx] = a[0];
+    dst[4u * l_rows + r_idx] = a[1];
+    dst[5u * l_rows + r_idx] = a[2];
+}
+
+c64 eval_zpk_at(ArrayRef<c64> z, ArrayRef<c64> p, f64 k, f64 w) noexcept {
+    const c64 ejw = keel::polar(1.0, w);
+    c64 val(k, 0.0);
+    for (usize i = 0u; i < z.size(); ++i) val *= (ejw - z[i]);
+    for (usize i = 0u; i < p.size(); ++i) {
+        const c64 d = ejw - p[i];
+        val = (keel::abs(d) > 0.0) ? (val / d) : c64(0.0, 0.0);
+    }
+    return val;
+}
+
+c64 eval_sos_at(MatRef<f64> sos, f64 w) noexcept {
+    const usize l_rows = sos.rows();
+    const f64* sd = sos.data();
+    const c64 e1 = keel::polar(1.0, -w);
+    const c64 e2 = keel::polar(1.0, -2.0 * w);
+    c64 acc(1.0, 0.0);
+    for (usize i = 0u; i < l_rows; ++i) {
+        const c64 num = sd[0u * l_rows + i] + sd[1u * l_rows + i] * e1 + sd[2u * l_rows + i] * e2;
+        const c64 den = sd[3u * l_rows + i] + sd[4u * l_rows + i] * e1 + sd[5u * l_rows + i] * e2;
+        acc *= num / den;
+    }
+    return acc;
+}
+
+} // namespace
+
+Error spec_filter_cols(MatRef<f64> x, const SpecFilterOptions& opts, MutMatRef<f64> y,
+                       Allocator* alloc) {
+    const usize nx = x.rows();
+    const usize ncols = x.cols();
+    if (y.rows() != nx || y.cols() != ncols || !keel::is_finite(opts.fs) || !(opts.fs > 0.0) ||
+        !keel::is_finite(opts.stopband_atten_db) || !(opts.stopband_atten_db > 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (nx == 0u || ncols == 0u) return Error::ok();
+
+    const f64 nyq = 0.5 * opts.fs;
+    auto fac = [](f64 s) noexcept { return 0.99 - 0.98 * s; };
+    const f64 s1 = opts.steepness1;
+    const f64 s2 = opts.steepness2;
+    if (!(s1 >= 0.5 && s1 < 1.0) || !(s2 >= 0.5 && s2 < 1.0)) return ErrorCode::InvalidArgument;
+
+    f64 wp[2]{};
+    f64 ws[2]{};
+    f64 edges[4]{};
+    usize wp_cnt = 1u;
+    usize edge_pairs = 1u;
+
+    if (opts.ftype == FilterType::Lowpass) {
+        wp[0] = opts.f1 / nyq;
+        if (!(wp[0] > 0.0 && wp[0] < 1.0)) return ErrorCode::InvalidArgument;
+        ws[0] = wp[0] + fac(s1) * (1.0 - wp[0]);
+        edges[0] = wp[0]; edges[1] = ws[0];
+    } else if (opts.ftype == FilterType::Highpass) {
+        wp[0] = opts.f1 / nyq;
+        if (!(wp[0] > 0.0 && wp[0] < 1.0)) return ErrorCode::InvalidArgument;
+        ws[0] = wp[0] - fac(s1) * wp[0];
+        edges[0] = ws[0]; edges[1] = wp[0];
+    } else if (opts.ftype == FilterType::Bandpass) {
+        wp_cnt = 2u; edge_pairs = 2u;
+        wp[0] = opts.f1 / nyq; wp[1] = opts.f2 / nyq;
+        if (!(wp[0] > 0.0 && wp[0] < wp[1] && wp[1] < 1.0)) return ErrorCode::InvalidArgument;
+        f64 w1 = fac(s1) * wp[0];
+        f64 w2 = fac(s2) * (1.0 - wp[1]);
+        if (opts.scalar_steepness) w1 = w2 = keel::min(w1, w2);
+        ws[0] = wp[0] - w1; ws[1] = wp[1] + w2;
+        edges[0] = ws[0]; edges[1] = wp[0];
+        edges[2] = wp[1]; edges[3] = ws[1];
+    } else {
+        wp_cnt = 2u; edge_pairs = 2u;
+        wp[0] = opts.f1 / nyq; wp[1] = opts.f2 / nyq;
+        if (!(wp[0] > 0.0 && wp[0] < wp[1] && wp[1] < 1.0)) return ErrorCode::InvalidArgument;
+        const f64 fc = 0.5 * (wp[0] + wp[1]);
+        const f64 w1 = fac(s1) * (fc - wp[0]);
+        const f64 w2 = fac(s2) * (wp[1] - fc);
+        ws[0] = wp[0] + w1; ws[1] = wp[1] - w2;
+        edges[0] = wp[0]; edges[1] = ws[0];
+        edges[2] = ws[1]; edges[3] = wp[1];
+    }
+
+    constexpr f64 kRpDb = 0.1;
+    const f64 rs_db = opts.stopband_atten_db;
+    const f64 gp_lin = keel::pow(10.0, kRpDb / 20.0);
+    const f64 dev_p = (gp_lin - 1.0) / (gp_lin + 1.0);
+    const f64 dev_s = keel::pow(10.0, -rs_db / 20.0);
+    const f64 delta = keel::min(dev_p, dev_s);
+    const f64 atten_a = -20.0 * keel::log10(delta);
+    const f64 beta = (atten_a > 50.0)
+                         ? (0.1102 * (atten_a - 8.7))
+                         : ((atten_a >= 21.0)
+                                ? (0.5842 * keel::pow(atten_a - 21.0, 0.4) + 0.07886 * (atten_a - 21.0))
+                                : 0.0);
+    f64 df = edges[1] - edges[0];
+    if (edge_pairs == 2u) df = keel::min(df, edges[3] - edges[2]);
+    i32 n_fir = keel::max<i32>(2, as<i32>(keel::ceil((atten_a - 7.95) / (2.285 * kPi * df))));
+    if ((n_fir % 2) != 0) n_fir += 1;
+
+    const bool use_fir =
+        (opts.resp == SpecFilterResp::Fir) ||
+        (opts.resp == SpecFilterResp::Auto && nx > as<usize>(3 * n_fir));
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    if (use_fir) {
+        f64 wn_fir[2]{edges[0] + 0.5 * (edges[1] - edges[0]),
+                      (edge_pairs == 2u) ? (edges[2] + 0.5 * (edges[3] - edges[2])) : 0.0};
+        const bool first_pass = (opts.ftype == FilterType::Lowpass || opts.ftype == FilterType::Bandstop);
+        const usize blen = as<usize>(n_fir) + 1u;
+        Array<f64> win(blen, 0.0, scratch.allocator());
+        KEEL_TRY(kaiser(beta, win.as_mut_ref()));
+        Array<f64> b(blen, 0.0, scratch.allocator());
+        KEEL_TRY(fir1_multiband(n_fir, ArrayRef<f64>(wn_fir, edge_pairs), first_pass, win.as_ref(),
+                                true, b.as_mut_ref(), scratch.allocator()));
+        const usize offset = blen / 2u;
+        for (usize c = 0u; c < ncols; ++c) {
+            const f64* xc = x.data() + c * nx;
+            f64* yc = y.data() + c * nx;
+            for (usize i = 0u; i < nx; ++i) {
+                f64 acc = 0.0;
+                for (usize k = 0u; k < blen; ++k) {
+                    if (i + offset >= k && (i + offset - k) < nx) {
+                        acc += xc[i + offset - k] * b[k];
+                    }
+                }
+                yc[i] = acc;
+            }
+        }
+        return Error::ok();
+    }
+
+    KEEL_TRY_ASSIGN(const OrderResult ord_res,
+                    ellipord(ArrayRef<f64>(wp, wp_cnt), ArrayRef<f64>(ws, wp_cnt), kRpDb, rs_db, false));
+    const i32 ord = ord_res.order;
+    KEEL_TRY_ASSIGN(const ZpkResult full_zpk,
+                    ellip_zpk(ord, kRpDb, rs_db, ArrayRef<f64>(wp, wp_cnt), opts.ftype, false,
+                              scratch.allocator()));
+
+    KEEL_TRY_ASSIGN(const SosResult base_sos,
+                    zp2sos(full_zpk.z.as_ref(), full_zpk.p.as_ref(), full_zpk.k,
+                           SosOrder::Down, SosScale::None, true, scratch.allocator()));
+    const usize l_rows = base_sos.num_sections;
+    const f64* src = base_sos.sos.data();
+    Array<f64> sos_buf(l_rows * 6u, 0.0, scratch.allocator());
+
+    const bool is_band = (opts.ftype == FilterType::Bandpass || opts.ftype == FilterType::Bandstop);
+    if (!is_band) {
+        const usize shift = ((ord % 2) == 0 && l_rows > 1u) ? 1u : 0u;
+        for (usize r = 0u; r < l_rows; ++r) {
+            const usize sr = (r + shift) % l_rows;
+            const f64 scale = (r == 0u) ? base_sos.gain : 1.0;
+            const f64 b[3] = {src[0u * l_rows + sr] * scale,
+                              src[1u * l_rows + sr] * scale,
+                              src[2u * l_rows + sr] * scale};
+            const f64 a[3] = {src[3u * l_rows + sr],
+                              src[4u * l_rows + sr],
+                              src[5u * l_rows + sr]};
+            write_sos_row(sos_buf.data(), l_rows, r, b, a);
+        }
+    } else {
+        const usize npairs = as<usize>(ord / 2);
+        const bool has_rem = ((ord % 2) != 0);
+        const usize rot = (!has_rem && npairs > 1u) ? 1u : 0u;
+        usize row = 0u;
+        for (usize t = 0u; t < npairs; ++t) {
+            const usize pi = (t + rot) % npairs;
+            const usize r0 = 2u * pi;
+            const usize r1 = 2u * pi + 1u;
+            const f64 b0_scale = (src[0u * l_rows + r0] != 0.0) ? src[0u * l_rows + r0] : 1.0;
+            const f64 b1_scale = (src[0u * l_rows + r1] != 0.0) ? src[0u * l_rows + r1] : 1.0;
+            f64 b0[3] = {src[0u * l_rows + r0] / b0_scale, src[1u * l_rows + r0] / b0_scale,
+                         src[2u * l_rows + r0] / b0_scale};
+            f64 b1[3] = {src[0u * l_rows + r1] / b1_scale, src[1u * l_rows + r1] / b1_scale,
+                         src[2u * l_rows + r1] / b1_scale};
+            f64 a0[3] = {src[3u * l_rows + r0], src[4u * l_rows + r0], src[5u * l_rows + r0]};
+            f64 a1[3] = {src[3u * l_rows + r1], src[4u * l_rows + r1], src[5u * l_rows + r1]};
+
+            f64 b_hi[3]{}, b_lo[3]{};
+            if (biquad_angle_key(b0) >= biquad_angle_key(b1)) {
+                keel::copy_n(b0, 3u, b_hi); keel::copy_n(b1, 3u, b_lo);
+            } else {
+                keel::copy_n(b1, 3u, b_hi); keel::copy_n(b0, 3u, b_lo);
+            }
+            f64 a_hi[3]{}, a_lo[3]{};
+            if (biquad_angle_key(a0) >= biquad_angle_key(a1)) {
+                keel::copy_n(a0, 3u, a_hi); keel::copy_n(a1, 3u, a_lo);
+            } else {
+                keel::copy_n(a1, 3u, a_hi); keel::copy_n(a0, 3u, a_lo);
+            }
+
+            const f64 a4[5] = {
+                a_lo[0] * a_hi[0],
+                a_lo[0] * a_hi[1] + a_lo[1] * a_hi[0],
+                a_lo[0] * a_hi[2] + a_lo[1] * a_hi[1] + a_lo[2] * a_hi[0],
+                a_lo[1] * a_hi[2] + a_lo[2] * a_hi[1],
+                a_lo[2] * a_hi[2],
+            };
+            f64 ang0 = 0.0, ang1 = 0.0;
+            francis_schur_4x4_angles(a4, ang0, ang1);
+            if (ang0 >= ang1) {
+                write_sos_row(sos_buf.data(), l_rows, row++, b_hi, a_hi);
+                write_sos_row(sos_buf.data(), l_rows, row++, b_lo, a_lo);
+            } else {
+                write_sos_row(sos_buf.data(), l_rows, row++, b_hi, a_lo);
+                write_sos_row(sos_buf.data(), l_rows, row++, b_lo, a_hi);
+            }
+        }
+        if (has_rem) {
+            const usize sr = l_rows - 1u;
+            const f64 b_scale = (src[0u * l_rows + sr] != 0.0) ? src[0u * l_rows + sr] : 1.0;
+            const f64 b_rem[3] = {src[0u * l_rows + sr] / b_scale, src[1u * l_rows + sr] / b_scale,
+                                  src[2u * l_rows + sr] / b_scale};
+            const f64 a_rem[3] = {src[3u * l_rows + sr], src[4u * l_rows + sr], src[5u * l_rows + sr]};
+            write_sos_row(sos_buf.data(), l_rows, row++, b_rem, a_rem);
+        }
+
+        const f64 w_chk = (opts.ftype == FilterType::Bandstop) ? 0.0 : (0.5 * kPi * (wp[0] + wp[1]));
+        const c64 hz = eval_zpk_at(full_zpk.z.as_ref(), full_zpk.p.as_ref(), full_zpk.k, w_chk);
+        const MatRef<f64> sos_ref(sos_buf.as_ref(), l_rows, 6u);
+        const c64 hs = eval_sos_at(sos_ref, w_chk);
+        const f64 g = (keel::abs(hs) > 0.0) ? (hz / hs).real() : base_sos.gain;
+        sos_buf[0u * l_rows + 0u] *= g;
+        sos_buf[1u * l_rows + 0u] *= g;
+        sos_buf[2u * l_rows + 0u] *= g;
+    }
+
+    Array<f64> g_ones(l_rows, 1.0, scratch.allocator());
+    return filtfilt_sos_cols(MatRef<f64>(sos_buf.as_ref(), l_rows, 6u), g_ones.as_ref(), x, y,
+                             scratch.allocator());
+}
+
 } // namespace stem::signal

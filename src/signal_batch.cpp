@@ -2961,4 +2961,30 @@ Error finddelay_cols(MatRef<f64> x, MatRef<f64> y, i64 maxlag, bool has_maxlag, 
     return Error::ok();
 }
 
+Error pulstran_eval_ext(ArrayRef<f64> t, ArrayRef<f64> delays, ArrayRef<f64> gains,
+                        Error (*cb)(ArrayRef<f64> shifted, MutArrayRef<f64> pulse, void* ctx),
+                        void* ctx, MutArrayRef<f64> out, Allocator* alloc) {
+    const usize n = t.size();
+    if (!cb || out.size() != n || (!gains.empty() && gains.size() != delays.size())) {
+        return ErrorCode::InvalidArgument;
+    }
+    f64* dst = out.data();
+    keel::zero_n(dst, n);
+    keel::ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> shifted(n, 0.0, scratch.allocator());
+    Array<f64> pulse(n, 0.0, scratch.allocator());
+    for (usize k = 0u; k < delays.size(); ++k) {
+        const f64 dk = delays[k];
+        const f64 gk = gains.empty() ? 1.0 : gains[k];
+        for (usize i = 0u; i < n; ++i) {
+            shifted[i] = t[i] - dk;
+        }
+        KEEL_TRY(cb(shifted.as_ref(), pulse.as_mut_ref(), ctx));
+        for (usize i = 0u; i < n; ++i) {
+            dst[i] += gk * pulse[i];
+        }
+    }
+    return Error::ok();
+}
+
 } // namespace stem::signal

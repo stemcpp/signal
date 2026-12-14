@@ -10,9 +10,10 @@ namespace stem::signal {
 
 namespace {
 
-inline f64 gauspuls_alpha(f64 fc, f64 bw) noexcept {
+inline f64 gauspuls_alpha(f64 fc, f64 bw, f64 bwr = -6.0) noexcept {
+    const f64 r = keel::pow(10.0, bwr / 20.0);
     const f64 pifb = kPi * fc * bw;
-    return -(pifb * pifb) / (4.0 * keel::log(0.5));
+    return -(pifb * pifb) / (4.0 * keel::log(r));
 }
 
 inline f64 rectpuls_scalar(f64 tv, f64 w) noexcept {
@@ -20,10 +21,13 @@ inline f64 rectpuls_scalar(f64 tv, f64 w) noexcept {
     return (tv >= -half && tv < half) ? 1.0 : 0.0;
 }
 
-inline f64 tripuls_scalar(f64 tv, f64 w) noexcept {
+inline f64 tripuls_scalar(f64 tv, f64 w, f64 skew = 0.0) noexcept {
     const f64 half = 0.5 * w;
-    const f64 a = keel::abs(tv);
-    return (a >= half) ? 0.0 : (1.0 - a / half);
+    if (tv <= -half || tv >= half) return 0.0;
+    const f64 peak = skew * half;
+    if (tv == peak) return 1.0;
+    if (tv < peak) return (tv + half) / (half * (1.0 + skew));
+    return (half - tv) / (half * (1.0 - skew));
 }
 
 inline f64 gauspuls_scalar(f64 tv, f64 fc, f64 alpha) noexcept {
@@ -41,49 +45,94 @@ Error rectpuls(ArrayRef<f64> t, f64 w, MutArrayRef<f64> out) noexcept {
 }
 
 Error tripuls(ArrayRef<f64> t, f64 w, MutArrayRef<f64> out) noexcept {
-    if (!keel::is_finite(w) || !(w > 0.0) || out.size() < t.size()) {
+    return tripuls(t, w, 0.0, out);
+}
+
+Error tripuls(ArrayRef<f64> t, f64 w, f64 skew, MutArrayRef<f64> out) noexcept {
+    if (!keel::is_finite(w) || !(w > 0.0) || !keel::is_finite(skew) ||
+        !(skew >= -1.0 && skew <= 1.0) || out.size() < t.size()) {
         return ErrorCode::InvalidArgument;
     }
-    for (usize i = 0; i < t.size(); ++i) out[i] = tripuls_scalar(t[i], w);
+    for (usize i = 0; i < t.size(); ++i) out[i] = tripuls_scalar(t[i], w, skew);
     return Error::ok();
 }
 
 Error gauspuls(ArrayRef<f64> t, f64 fc, f64 bw, MutArrayRef<f64> out) noexcept {
-    if (!keel::is_finite(fc) || !keel::is_finite(bw) || !(fc > 0.0) || !(bw > 0.0) ||
-        out.size() < t.size()) {
+    return gauspuls(t, fc, bw, -6.0, out, {}, {});
+}
+
+Error gauspuls(ArrayRef<f64> t, f64 fc, f64 bw, f64 bwr, MutArrayRef<f64> yi, MutArrayRef<f64> yq,
+               MutArrayRef<f64> ye) noexcept {
+    if (!keel::is_finite(fc) || !keel::is_finite(bw) || !keel::is_finite(bwr) ||
+        !(fc > 0.0) || !(bw > 0.0) || !(bwr < 0.0) || yi.size() < t.size() ||
+        (!yq.empty() && yq.size() < t.size()) || (!ye.empty() && ye.size() < t.size())) {
         return ErrorCode::InvalidArgument;
     }
-    const f64 alpha = gauspuls_alpha(fc, bw);
-    for (usize i = 0; i < t.size(); ++i) out[i] = gauspuls_scalar(t[i], fc, alpha);
+    const f64 alpha = gauspuls_alpha(fc, bw, bwr);
+    for (usize i = 0; i < t.size(); ++i) {
+        const f64 tv = t[i];
+        const f64 env = keel::exp(-alpha * tv * tv);
+        const f64 ang = kTau * fc * tv;
+        yi[i] = env * keel::cos(ang);
+        if (!yq.empty()) yq[i] = env * keel::sin(ang);
+        if (!ye.empty()) ye[i] = env;
+    }
     return Error::ok();
+}
+
+Result<f64> gauspuls_cutoff(f64 fc, f64 bw, f64 bwr, f64 tpe) noexcept {
+    if (!keel::is_finite(fc) || !keel::is_finite(bw) || !keel::is_finite(bwr) ||
+        !keel::is_finite(tpe) || !(fc > 0.0) || !(bw > 0.0) || !(bwr < 0.0) || !(tpe < 0.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64 alpha = gauspuls_alpha(fc, bw, bwr);
+    const f64 tv = 1.0 / (2.0 * alpha);
+    const f64 arg = -2.0 * tv * keel::log(keel::pow(10.0, tpe / 20.0));
+    return keel::sqrt(keel::max(0.0, arg));
 }
 
 Error pulstran_builtin(ArrayRef<f64> t, ArrayRef<f64> d, PulstranKind kind, f64 fc_or_w, f64 bw,
                        MutArrayRef<f64> out) noexcept {
+    return pulstran_builtin_ext(t, d, {}, kind, fc_or_w,
+                                (kind == PulstranKind::Tripuls) ? 0.0 : bw, -6.0, out);
+}
+
+Error pulstran_builtin_ext(ArrayRef<f64> t, ArrayRef<f64> delays, ArrayRef<f64> gains,
+                           PulstranKind kind, f64 p1, f64 p2, f64 p3,
+                           MutArrayRef<f64> out) noexcept {
     const usize n = t.size();
-    if (out.size() < n) return ErrorCode::InvalidArgument;
+    if (out.size() < n || (!gains.empty() && gains.size() != delays.size())) {
+        return ErrorCode::InvalidArgument;
+    }
     for (usize i = 0; i < n; ++i) out[i] = 0.0;
 
     if (kind == PulstranKind::Rectpuls) {
-        if (!keel::is_finite(fc_or_w) || !(fc_or_w > 0.0)) return ErrorCode::InvalidArgument;
-        for (usize k = 0; k < d.size(); ++k) {
-            const f64 dk = d[k];
-            for (usize i = 0; i < n; ++i) out[i] += rectpuls_scalar(t[i] - dk, fc_or_w);
+        if (!keel::is_finite(p1) || !(p1 > 0.0)) return ErrorCode::InvalidArgument;
+        for (usize k = 0; k < delays.size(); ++k) {
+            const f64 dk = delays[k];
+            const f64 gk = gains.empty() ? 1.0 : gains[k];
+            for (usize i = 0; i < n; ++i) out[i] += gk * rectpuls_scalar(t[i] - dk, p1);
         }
     } else if (kind == PulstranKind::Tripuls) {
-        if (!keel::is_finite(fc_or_w) || !(fc_or_w > 0.0)) return ErrorCode::InvalidArgument;
-        for (usize k = 0; k < d.size(); ++k) {
-            const f64 dk = d[k];
-            for (usize i = 0; i < n; ++i) out[i] += tripuls_scalar(t[i] - dk, fc_or_w);
-        }
-    } else {
-        if (!keel::is_finite(fc_or_w) || !keel::is_finite(bw) || !(fc_or_w > 0.0) || !(bw > 0.0)) {
+        if (!keel::is_finite(p1) || !(p1 > 0.0) || !keel::is_finite(p2) ||
+            !(p2 >= -1.0 && p2 <= 1.0)) {
             return ErrorCode::InvalidArgument;
         }
-        const f64 alpha = gauspuls_alpha(fc_or_w, bw);
-        for (usize k = 0; k < d.size(); ++k) {
-            const f64 dk = d[k];
-            for (usize i = 0; i < n; ++i) out[i] += gauspuls_scalar(t[i] - dk, fc_or_w, alpha);
+        for (usize k = 0; k < delays.size(); ++k) {
+            const f64 dk = delays[k];
+            const f64 gk = gains.empty() ? 1.0 : gains[k];
+            for (usize i = 0; i < n; ++i) out[i] += gk * tripuls_scalar(t[i] - dk, p1, p2);
+        }
+    } else {
+        if (!keel::is_finite(p1) || !keel::is_finite(p2) || !keel::is_finite(p3) ||
+            !(p1 > 0.0) || !(p2 > 0.0) || !(p3 < 0.0)) {
+            return ErrorCode::InvalidArgument;
+        }
+        const f64 alpha = gauspuls_alpha(p1, p2, p3);
+        for (usize k = 0; k < delays.size(); ++k) {
+            const f64 dk = delays[k];
+            const f64 gk = gains.empty() ? 1.0 : gains[k];
+            for (usize i = 0; i < n; ++i) out[i] += gk * gauspuls_scalar(t[i] - dk, p1, alpha);
         }
     }
     return Error::ok();
@@ -136,6 +185,48 @@ Error sinc(ArrayRef<f64> t, MutArrayRef<f64> out) noexcept {
     return Error::ok();
 }
 
+Error sinc(ArrayRef<f32> t, MutArrayRef<f32> out) noexcept {
+    if (out.size() < t.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < t.size(); ++i) {
+        const f32 tv = t[i];
+        if (tv == 0.0f) {
+            out[i] = 1.0f;
+        } else {
+            const f32 pt = kPiF * tv;
+            out[i] = keel::sin(pt) / pt;
+        }
+    }
+    return Error::ok();
+}
+
+Error sinc(ArrayRef<c64> t, MutArrayRef<c64> out) noexcept {
+    if (out.size() < t.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < t.size(); ++i) {
+        const c64 tv = t[i];
+        if (tv.real() == 0.0 && tv.imag() == 0.0) {
+            out[i] = c64(1.0, 0.0);
+        } else {
+            const c64 pt = kPi * tv;
+            out[i] = keel::sin(pt) / pt;
+        }
+    }
+    return Error::ok();
+}
+
+Error sinc(ArrayRef<c32> t, MutArrayRef<c32> out) noexcept {
+    if (out.size() < t.size()) return ErrorCode::InvalidArgument;
+    for (usize i = 0; i < t.size(); ++i) {
+        const c32 tv = t[i];
+        if (tv.real() == 0.0f && tv.imag() == 0.0f) {
+            out[i] = c32(1.0f, 0.0f);
+        } else {
+            const c32 pt = kPiF * tv;
+            out[i] = keel::sin(pt) / pt;
+        }
+    }
+    return Error::ok();
+}
+
 Error gmonopuls(ArrayRef<f64> t, f64 fc, MutArrayRef<f64> out) noexcept {
     if (!keel::is_finite(fc) || !(fc > 0.0) || out.size() < t.size()) {
         return ErrorCode::InvalidArgument;
@@ -148,6 +239,11 @@ Error gmonopuls(ArrayRef<f64> t, f64 fc, MutArrayRef<f64> out) noexcept {
         out[i] = k * tv * keel::exp(-2.0 * pft * pft);
     }
     return Error::ok();
+}
+
+Result<f64> gmonopuls_cutoff(f64 fc) noexcept {
+    if (!keel::is_finite(fc) || !(fc > 0.0)) return ErrorCode::InvalidArgument;
+    return 1.0 / (kPi * fc);
 }
 
 Error diric(ArrayRef<f64> x, i32 n, MutArrayRef<f64> out) noexcept {
@@ -339,6 +435,27 @@ Error modulate(MatRef<f64> x, f64 fc, f64 fs, ModulationMethod method, Optional<
     return Error::ok();
 }
 
+Error modulate_qam(MatRef<f64> x1, MatRef<f64> x2, f64 fc, f64 fs, MutMatRef<f64> out) noexcept {
+    if (!keel::is_finite(fs) || !(fs > 0.0) || !keel::is_finite(fc)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (x1.empty()) return Error::ok();
+    const usize len = x1.rows(), cols = x1.cols();
+    if (x2.rows() != len || x2.cols() != cols || out.rows() != len || out.cols() != cols) {
+        return ErrorCode::InvalidArgument;
+    }
+    const f64* p1 = x1.data();
+    const f64* p2 = x2.data();
+    f64* op = out.data();
+    for (usize c = 0; c < cols; ++c) {
+        for (usize r = 0; r < len; ++r) {
+            const f64 ang = kTau * fc * (as<f64>(r) / fs);
+            op[c * len + r] = p1[c * len + r] * keel::cos(ang) + p2[c * len + r] * keel::sin(ang);
+        }
+    }
+    return Error::ok();
+}
+
 Error demod(MatRef<f64> y, f64 fc, f64 fs, ModulationMethod method, MutMatRef<f64> out,
             Allocator* alloc) {
     return demod(y, fc, fs, method, kNullOpt, out, alloc);
@@ -418,6 +535,55 @@ Error demod(MatRef<f64> y, f64 fc, f64 fs, ModulationMethod method, Optional<f64
         }
         if (offset != 0.0) {
             for (usize r = 0; r < len; ++r) ocol[r] -= offset;
+        }
+    }
+    return Error::ok();
+}
+
+Error demod_qam(MatRef<f64> y, f64 fc, f64 fs, MutMatRef<f64> out1, MutMatRef<f64> out2,
+                Allocator* alloc) {
+    if (!keel::is_finite(fs) || !(fs > 0.0) || !keel::is_finite(fc)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (y.empty()) return Error::ok();
+    const usize len = y.rows(), cols = y.cols();
+    if (out1.rows() != len || out1.cols() != cols ||
+        (!out2.empty() && (out2.rows() != len || out2.cols() != cols))) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> mixed(len, 0.0, scratch.allocator());
+    const f64 wn = fc * 2.0 / fs;
+    const bool use_lpf = (wn > 0.0 && wn < 1.0);
+    TfResult tf;
+    if (use_lpf) {
+        KEEL_TRY_ASSIGN(tf, butter(5, ArrayRef<f64>(&wn, 1), FilterType::Lowpass, false,
+                                   scratch.allocator()));
+    }
+    const f64* yp = y.data();
+    f64* o1 = out1.data();
+    f64* o2 = out2.empty() ? nullptr : out2.data();
+    for (usize c = 0; c < cols; ++c) {
+        const f64* ycol = yp + c * len;
+        for (usize r = 0; r < len; ++r) {
+            mixed[r] = 2.0 * ycol[r] * keel::cos(kTau * fc * (as<f64>(r) / fs));
+        }
+        if (use_lpf) {
+            KEEL_TRY(filtfilt(tf.b.as_ref(), tf.a.as_ref(), mixed.as_ref(),
+                              MutArrayRef<f64>(o1 + c * len, len), scratch.allocator()));
+        } else {
+            for (usize r = 0; r < len; ++r) o1[c * len + r] = mixed[r];
+        }
+        if (o2) {
+            for (usize r = 0; r < len; ++r) {
+                mixed[r] = 2.0 * ycol[r] * keel::sin(kTau * fc * (as<f64>(r) / fs));
+            }
+            if (use_lpf) {
+                KEEL_TRY(filtfilt(tf.b.as_ref(), tf.a.as_ref(), mixed.as_ref(),
+                                  MutArrayRef<f64>(o2 + c * len, len), scratch.allocator()));
+            } else {
+                for (usize r = 0; r < len; ++r) o2[c * len + r] = mixed[r];
+            }
         }
     }
     return Error::ok();

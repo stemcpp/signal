@@ -1,5 +1,6 @@
 #include "stem/signal.h"
 #include "signal_internal.h"
+#include "stem/interp.h"
 
 #include "keel/arena.h"
 #include "keel/array.h"
@@ -441,6 +442,295 @@ Result<Array<f64>> decimate(ArrayRef<f64> x, usize factor, Allocator* alloc) {
         out[i] = filtered[nbeg + i * factor];
     }
     return out;
+}
+
+Result<Array<f64>> decimate_iir(ArrayRef<f64> x, usize factor, i32 order, Allocator* alloc) {
+    if (factor == 0u || order < 1) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize nx = x.size();
+    if (factor == 1u || nx == 0u) {
+        return Array<f64>(x, alloc);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const f64 wn_val = 0.8 / as<f64>(factor);
+    KEEL_TRY_ASSIGN(const TfResult tf, cheby1(order, 0.05, ArrayRef<f64>(&wn_val, 1u),
+                                              FilterType::Lowpass, false, scratch.allocator()));
+    Array<f64> filtered(nx, 0.0, scratch.allocator());
+    KEEL_TRY(filtfilt(tf.b.as_ref(), tf.a.as_ref(), x, filtered.as_mut_ref(), scratch.allocator()));
+    const usize out_len = (nx + factor - 1u) / factor;
+    const usize nbeg = (nx - 1u) % factor;
+    Array<f64> out(out_len, 0.0, alloc);
+    for (usize i = 0u; i < out_len; ++i) {
+        out[i] = filtered[nbeg + i * factor];
+    }
+    return out;
+}
+
+Result<Array<f64>> decimate_fir(ArrayRef<f64> x, usize factor, i32 order, Allocator* alloc) {
+    if (factor == 0u || order < 1) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize nx = x.size();
+    if (factor == 1u || nx == 0u) {
+        return Array<f64>(x, alloc);
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    const usize uord = as<usize>(order);
+    const usize blen = uord + 1u;
+    Array<f64> b(blen, 0.0, scratch.allocator());
+    const f64 wn_val = 1.0 / as<f64>(factor);
+    KEEL_TRY(fir1_multiband(order, ArrayRef<f64>(&wn_val, 1u), true, {}, true, b.as_mut_ref(),
+                            scratch.allocator()));
+
+    const usize m_left = uord / 2u;
+    const usize m_right = uord - m_left;
+    Array<f64> x_pad(nx + uord, 0.0, scratch.allocator());
+    for (usize i = 0u; i < m_left; ++i) {
+        const usize src = keel::min(m_left - i, nx - 1u);
+        x_pad[i] = 2.0 * x[0] - x[src];
+    }
+    for (usize i = 0u; i < nx; ++i) {
+        x_pad[m_left + i] = x[i];
+    }
+    for (usize i = 0u; i < m_right; ++i) {
+        const usize off = keel::min(i + 1u, nx - 1u);
+        x_pad[m_left + nx + i] = 2.0 * x[nx - 1u] - x[nx - 1u - off];
+    }
+
+    const usize out_len = (nx + factor - 1u) / factor;
+    Array<f64> out(out_len, 0.0, alloc);
+    for (usize j = 0u; j < out_len; ++j) {
+        const usize idx = j * factor;
+        f64 acc = 0.0;
+        for (usize k = 0u; k <= uord; ++k) {
+            acc += b[k] * x_pad[idx + uord - k];
+        }
+        out[j] = acc;
+    }
+    return out;
+}
+
+Result<InterpResult> interp_with_filter(ArrayRef<f64> x, usize r, i32 l, f64 alpha, Allocator* alloc) {
+    if (r == 0u || l < 1 || !keel::is_finite(alpha) || !(alpha > 0.0 && alpha <= 1.0)) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize ul = as<usize>(l);
+    const usize nx = x.size();
+    if (nx < 2u * ul + 1u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize blen = 2u * ul * r + 1u;
+    Array<f64> b(blen, 0.0, alloc);
+    const usize center = ul * r;
+    b[center] = 1.0;
+
+    if (r == 1u) {
+        return InterpResult{Array<f64>(x, alloc), keel::move(b)};
+    }
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    auto sinc_val = [](f64 u) noexcept {
+        if (keel::abs(u) < 1e-15) return 1.0;
+        const f64 pu = kPi * u;
+        return keel::sin(pu) / pu;
+    };
+    const usize dim = 2u * ul;
+    Array<f64> a_mat(dim * dim, 0.0, scratch.allocator());
+    for (usize i = 0u; i < dim; ++i) {
+        for (usize j = 0u; j < dim; ++j) {
+            a_mat[i * dim + j] = sinc_val(alpha * as<f64>(as<i64>(i) - as<i64>(j)));
+        }
+    }
+    Array<f64> a_work(dim * dim, 0.0, scratch.allocator());
+    Array<f64> rhs(dim, 0.0, scratch.allocator());
+
+    for (usize p = 1u; p < r; ++p) {
+        for (usize i = 0u; i < dim * dim; ++i) a_work[i] = a_mat[i];
+        const f64 frac = as<f64>(p) / as<f64>(r);
+        for (usize k = 0u; k < dim; ++k) {
+            rhs[k] = sinc_val(alpha * (as<f64>(as<i64>(k) - as<i64>(ul)) + frac));
+        }
+        for (usize k = 0u; k < dim; ++k) {
+            usize piv = k;
+            f64 best = keel::abs(a_work[k * dim + k]);
+            for (usize i = k + 1u; i < dim; ++i) {
+                const f64 v = keel::abs(a_work[i * dim + k]);
+                if (v > best) {
+                    best = v;
+                    piv = i;
+                }
+            }
+            if (piv != k) {
+                for (usize j = k; j < dim; ++j) keel::swap(a_work[k * dim + j], a_work[piv * dim + j]);
+                keel::swap(rhs[k], rhs[piv]);
+            }
+            const f64 diag = a_work[k * dim + k];
+            if (keel::abs(diag) < 1e-300) return ErrorCode::Singular;
+            for (usize i = k + 1u; i < dim; ++i) {
+                const f64 fac = a_work[i * dim + k] / diag;
+                for (usize j = k + 1u; j < dim; ++j) a_work[i * dim + j] -= fac * a_work[k * dim + j];
+                rhs[i] -= fac * rhs[k];
+            }
+        }
+        for (usize i = dim; i-- > 0u;) {
+            f64 s = rhs[i];
+            for (usize j = i + 1u; j < dim; ++j) s -= a_work[i * dim + j] * rhs[j];
+            rhs[i] = s / a_work[i * dim + i];
+        }
+        for (usize k = 0u; k < dim; ++k) {
+            const i64 idx = as<i64>(center) + (as<i64>(k) - as<i64>(ul)) * as<i64>(r) + as<i64>(p);
+            if (idx >= 0 && as<usize>(idx) < blen) {
+                b[as<usize>(idx)] = rhs[k];
+            }
+        }
+    }
+
+    Array<f64> xp(nx + 2u * ul, 0.0, scratch.allocator());
+    for (usize i = 0u; i < ul; ++i) xp[i] = 2.0 * x[0] - x[ul - i];
+    for (usize i = 0u; i < nx; ++i) xp[ul + i] = x[i];
+    for (usize i = 0u; i < ul; ++i) xp[ul + nx + i] = 2.0 * x[nx - 1u] - x[nx - 2u - i];
+
+    const usize yp_len = upfirdn_length(xp.size(), blen, r, 1u);
+    Array<f64> yp(yp_len, 0.0, scratch.allocator());
+    KEEL_TRY(upfirdn(xp.as_ref(), b.as_ref(), r, 1u, yp.as_mut_ref(), scratch.allocator()));
+    const usize out_len = nx * r;
+    Array<f64> y(out_len, 0.0, alloc);
+    const usize start_off = 2u * ul * r;
+    for (usize i = 0u; i < out_len; ++i) y[i] = yp[start_off + i];
+    return InterpResult{keel::move(y), keel::move(b)};
+}
+
+Result<ResampleNonuniformResult> resample_nonuniform(
+    ArrayRef<f64> x, ArrayRef<f64> tx, f64 fs, usize p, usize q, ResampleInterpMethod method,
+    Allocator* alloc) {
+    const usize nx = x.size();
+    if (nx < 2u || tx.size() != nx) return ErrorCode::InvalidArgument;
+    for (usize i = 0u; i < nx; ++i) {
+        if (!keel::is_finite(tx[i]) || (i > 0u && !(tx[i] > tx[i - 1u]))) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    const f64 ts_avg = (tx[nx - 1u] - tx[0]) / as<f64>(nx - 1u);
+    const f64 fs_eff = (fs > 0.0) ? fs : (1.0 / ts_avg);
+    if (!keel::is_finite(fs_eff) || !(fs_eff > 0.0)) return ErrorCode::InvalidArgument;
+
+    if (p == 0u || q == 0u) {
+        const f64 target = fs_eff * ts_avg;
+        const f64 tol = 1e-6 * keel::max(1.0, keel::abs(target));
+        f64 r = target;
+        usize h0 = 0u, h1 = 1u, k0 = 1u, k1 = 0u;
+        for (i32 it = 0; it < 30; ++it) {
+            const f64 fl = keel::floor(r);
+            const usize a = as<usize>(fl);
+            const usize h2 = a * h1 + h0;
+            const usize k2 = a * k1 + k0;
+            h0 = h1; h1 = h2;
+            k0 = k1; k1 = k2;
+            if (k1 > 0u && keel::abs(as<f64>(h1) / as<f64>(k1) - target) <= tol) break;
+            const f64 rem = r - fl;
+            if (rem < 1e-15) break;
+            r = 1.0 / rem;
+        }
+        p = keel::max<usize>(h1, 1u);
+        q = keel::max<usize>(k1, 1u);
+    }
+    const usize g = gcd_usize(p, q);
+    p /= g;
+    q /= g;
+
+    const f64 ts_grid = (as<f64>(p) / as<f64>(q)) / fs_eff;
+    const f64 span = tx[nx - 1u] - tx[0];
+    const usize n_grid = as<usize>(keel::floor(span / ts_grid + 1e-12)) + 1u;
+
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> t_grid(n_grid, 0.0, scratch.allocator());
+    for (usize k = 0u; k < n_grid; ++k) {
+        t_grid[k] = tx[0] + as<f64>(k) * ts_grid;
+    }
+    if (n_grid > 0u && keel::abs(t_grid[n_grid - 1u] - tx[nx - 1u]) <= 1e-12 * ts_grid) {
+        t_grid[n_grid - 1u] = tx[nx - 1u];
+    }
+
+    stem::interp::Interp1Options iopts;
+    iopts.method = (method == ResampleInterpMethod::Pchip)
+                       ? stem::interp::Interp1Method::Pchip
+                       : ((method == ResampleInterpMethod::Spline)
+                              ? stem::interp::Interp1Method::Spline
+                              : stem::interp::Interp1Method::Linear);
+    iopts.extrap = stem::interp::ExtrapMode::Method;
+    Array<f64> x_grid(n_grid, 0.0, scratch.allocator());
+    KEEL_TRY(stem::interp::interp1(tx, x, t_grid.as_ref(), iopts, x_grid.as_mut_ref(),
+                                   scratch.allocator()));
+
+    KEEL_TRY_ASSIGN(auto res, resample_with_filter(x_grid.as_ref(), p, q, 10, 5.0, alloc));
+    Array<f64> ty(res.y.size(), 0.0, alloc);
+    for (usize k = 0u; k < res.y.size(); ++k) {
+        ty[k] = tx[0] + as<f64>(k) / fs_eff;
+    }
+    return ResampleNonuniformResult{keel::move(res.y), keel::move(ty), keel::move(res.b)};
+}
+
+Error resample_bno(ArrayRef<f64> x, usize b_ext, usize n_dim, usize o_ext, usize p, usize q,
+                   i32 n_order, f64 beta, MutArrayRef<f64> out, Array<f64>* b_out,
+                   Allocator* alloc) {
+    if (b_ext == 0u || o_ext == 0u || n_dim == 0u || p == 0u || q == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    const usize g = gcd_usize(p, q);
+    const usize pu = p / g, qu = q / g;
+    const usize n_out = (n_dim * pu + qu - 1u) / qu;
+    if (x.size() < b_ext * n_dim * o_ext || out.size() < b_ext * n_out * o_ext) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> fiber(n_dim, 0.0, scratch.allocator());
+    for (usize o = 0u; o < o_ext; ++o) {
+        for (usize b = 0u; b < b_ext; ++b) {
+            for (usize i = 0u; i < n_dim; ++i) fiber[i] = x[o * n_dim * b_ext + i * b_ext + b];
+            KEEL_TRY_ASSIGN(auto res,
+                            resample_with_filter(fiber.as_ref(), p, q, n_order, beta,
+                                                 scratch.allocator()));
+            if (b_out && o == 0u && b == 0u) {
+                *b_out = Array<f64>(res.b.as_ref(), alloc);
+            }
+            for (usize j = 0u; j < n_out; ++j) {
+                out[o * n_out * b_ext + j * b_ext + b] = res.y[j];
+            }
+        }
+    }
+    return Error::ok();
+}
+
+Error resample_nonuniform_bno(ArrayRef<f64> x, usize b_ext, usize n_dim, usize o_ext,
+                              ArrayRef<f64> tx, f64 fs, usize p, usize q,
+                              ResampleInterpMethod method, Array<f64>& out_flat, Array<f64>& ty_out,
+                              Array<f64>& b_out, usize* n_out_dim, Allocator* alloc) {
+    if (b_ext == 0u || o_ext == 0u || n_dim < 2u || x.size() < b_ext * n_dim * o_ext) {
+        return ErrorCode::InvalidArgument;
+    }
+    ArenaTemp scratch = keel::get_scratch(alloc);
+    Array<f64> fiber(n_dim, 0.0, scratch.allocator());
+    usize n_out = 0u;
+    for (usize o = 0u; o < o_ext; ++o) {
+        for (usize b = 0u; b < b_ext; ++b) {
+            for (usize i = 0u; i < n_dim; ++i) fiber[i] = x[o * n_dim * b_ext + i * b_ext + b];
+            KEEL_TRY_ASSIGN(auto res,
+                            resample_nonuniform(fiber.as_ref(), tx, fs, p, q, method,
+                                                scratch.allocator()));
+            if (o == 0u && b == 0u) {
+                n_out = res.y.size();
+                out_flat = Array<f64>(b_ext * n_out * o_ext, 0.0, alloc);
+                ty_out = Array<f64>(res.ty.as_ref(), alloc);
+                b_out = Array<f64>(res.b.as_ref(), alloc);
+                if (n_out_dim) *n_out_dim = n_out;
+            }
+            for (usize j = 0u; j < n_out; ++j) {
+                out_flat[o * n_out * b_ext + j * b_ext + b] = res.y[j];
+            }
+        }
+    }
+    return Error::ok();
 }
 
 Result<Array<f64>> resample(ArrayRef<f64> x, usize p, usize q, i32 n_order, f64 beta,

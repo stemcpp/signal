@@ -733,6 +733,27 @@ struct KaiserOrdResult {
 [[nodiscard]] Error freqs(ArrayRef<c64> b, ArrayRef<c64> a, ArrayRef<f64> w,
                           MutArrayRef<c64> h_out) noexcept;
 
+enum class SpecFilterResp : u8 {
+    Auto = 0,
+    Fir = 1,
+    Iir = 2,
+};
+
+struct SpecFilterOptions {
+    FilterType ftype = FilterType::Lowpass;
+    SpecFilterResp resp = SpecFilterResp::Auto;
+    f64 fs = 2.0;
+    f64 f1 = 0.25;
+    f64 f2 = 0.75;
+    f64 steepness1 = 0.85;
+    f64 steepness2 = 0.85;
+    bool scalar_steepness = false;
+    f64 stopband_atten_db = 60.0;
+};
+
+[[nodiscard]] Error spec_filter_cols(MatRef<f64> x, const SpecFilterOptions& opts,
+                                     MutMatRef<f64> y, Allocator* alloc = nullptr);
+
 // Top-level IIR filter designs (`wn` has length 1 for LP/HP, length 2 for BP/BS).
 [[nodiscard]] Result<TfResult> butter(i32 n, ArrayRef<f64> wn, FilterType ftype, bool analog,
                                       Allocator* alloc = nullptr);
@@ -1362,6 +1383,53 @@ struct ResampleResultF32 {
 // Anti-aliased integer decimation (order-8 Chebyshev I, Rp=0.05 dB, zero-phase filtfilt).
 [[nodiscard]] Result<Array<f64>> decimate(ArrayRef<f64> x, usize factor,
                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> decimate_iir(ArrayRef<f64> x, usize factor, i32 order = 8,
+                                              Allocator* alloc = nullptr);
+[[nodiscard]] Result<Array<f64>> decimate_fir(ArrayRef<f64> x, usize factor, i32 order = 30,
+                                              Allocator* alloc = nullptr);
+
+struct InterpResult {
+    Array<f64> y;
+    Array<f64> b;
+
+    InterpResult() noexcept = default;
+    explicit InterpResult(Allocator* alloc) noexcept : y(alloc), b(alloc) {}
+    InterpResult(Array<f64> y_in, Array<f64> b_in) noexcept
+        : y(keel::move(y_in)), b(keel::move(b_in)) {}
+};
+
+[[nodiscard]] Result<InterpResult> interp_with_filter(ArrayRef<f64> x, usize r, i32 l = 4,
+                                                      f64 alpha = 0.5, Allocator* alloc = nullptr);
+
+enum class ResampleInterpMethod : u8 {
+    Linear = 0,
+    Pchip = 1,
+    Spline = 2,
+};
+
+struct ResampleNonuniformResult {
+    Array<f64> y;
+    Array<f64> ty;
+    Array<f64> b;
+
+    ResampleNonuniformResult() noexcept = default;
+    explicit ResampleNonuniformResult(Allocator* alloc) noexcept : y(alloc), ty(alloc), b(alloc) {}
+    ResampleNonuniformResult(Array<f64> y_in, Array<f64> ty_in, Array<f64> b_in) noexcept
+        : y(keel::move(y_in)), ty(keel::move(ty_in)), b(keel::move(b_in)) {}
+};
+
+[[nodiscard]] Result<ResampleNonuniformResult> resample_nonuniform(
+    ArrayRef<f64> x, ArrayRef<f64> tx, f64 fs, usize p, usize q, ResampleInterpMethod method,
+    Allocator* alloc = nullptr);
+[[nodiscard]] Error resample_bno(ArrayRef<f64> x, usize b_ext, usize n_dim, usize o_ext,
+                                 usize p, usize q, i32 n_order, f64 beta, MutArrayRef<f64> out,
+                                 Array<f64>* b_out = nullptr, Allocator* alloc = nullptr);
+[[nodiscard]] Error resample_nonuniform_bno(ArrayRef<f64> x, usize b_ext, usize n_dim, usize o_ext,
+                                            ArrayRef<f64> tx, f64 fs, usize p, usize q,
+                                            ResampleInterpMethod method, Array<f64>& out_flat,
+                                            Array<f64>& ty_out, Array<f64>& b_out,
+                                            usize* n_out_dim = nullptr,
+                                            Allocator* alloc = nullptr);
 
 // Rational resampling by p/q using Kaiser-windowed ideal sinc anti-alias filter + polyphase upfirdn.
 [[nodiscard]] Result<Array<f64>> resample(ArrayRef<f64> x, usize p, usize q, i32 n_order = 10,
@@ -1779,17 +1847,30 @@ enum class ModulationMethod : u8 {
     Amssb,
     Fm,
     Pm,
+    Qam,
 };
 
 [[nodiscard]] Error rectpuls(ArrayRef<f64> t, f64 w, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error tripuls(ArrayRef<f64> t, f64 w, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error tripuls(ArrayRef<f64> t, f64 w, f64 skew, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error gauspuls(ArrayRef<f64> t, f64 fc, f64 bw, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error gauspuls(ArrayRef<f64> t, f64 fc, f64 bw, f64 bwr, MutArrayRef<f64> yi,
+                             MutArrayRef<f64> yq = {}, MutArrayRef<f64> ye = {}) noexcept;
+[[nodiscard]] Result<f64> gauspuls_cutoff(f64 fc, f64 bw, f64 bwr = -6.0,
+                                          f64 tpe = -60.0) noexcept;
 [[nodiscard]] Error pulstran_builtin(ArrayRef<f64> t, ArrayRef<f64> d, PulstranKind kind,
                                      f64 fc_or_w, f64 bw, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error pulstran_builtin_ext(ArrayRef<f64> t, ArrayRef<f64> delays,
+                                         ArrayRef<f64> gains, PulstranKind kind, f64 p1, f64 p2,
+                                         f64 p3, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error square(ArrayRef<f64> t, f64 duty, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error sawtooth(ArrayRef<f64> t, f64 width, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error sinc(ArrayRef<f64> t, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Error sinc(ArrayRef<f32> t, MutArrayRef<f32> out) noexcept;
+[[nodiscard]] Error sinc(ArrayRef<c64> t, MutArrayRef<c64> out) noexcept;
+[[nodiscard]] Error sinc(ArrayRef<c32> t, MutArrayRef<c32> out) noexcept;
 [[nodiscard]] Error gmonopuls(ArrayRef<f64> t, f64 fc, MutArrayRef<f64> out) noexcept;
+[[nodiscard]] Result<f64> gmonopuls_cutoff(f64 fc) noexcept;
 [[nodiscard]] Error diric(ArrayRef<f64> x, i32 n, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error chirp(ArrayRef<f64> t, f64 f0, f64 t1, f64 f1, MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error chirp(ArrayRef<f64> t, f64 f0, f64 t1, f64 f1, ChirpMethod method, f64 phi_deg,
@@ -1800,10 +1881,14 @@ enum class ModulationMethod : u8 {
                              MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error modulate(MatRef<f64> x, f64 fc, f64 fs, ModulationMethod method,
                              Optional<f64> opt, MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error modulate_qam(MatRef<f64> x1, MatRef<f64> x2, f64 fc, f64 fs,
+                                 MutMatRef<f64> out) noexcept;
 [[nodiscard]] Error demod(MatRef<f64> y, f64 fc, f64 fs, ModulationMethod method,
                           MutMatRef<f64> out, Allocator* alloc = nullptr);
 [[nodiscard]] Error demod(MatRef<f64> y, f64 fc, f64 fs, ModulationMethod method,
                           Optional<f64> opt, MutMatRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error demod_qam(MatRef<f64> y, f64 fc, f64 fs, MutMatRef<f64> out1,
+                              MutMatRef<f64> out2 = {}, Allocator* alloc = nullptr);
 [[nodiscard]] Error vco(MatRef<f64> x, f64 fc, f64 range1, f64 fs, MutMatRef<f64> out) noexcept;
 
 // ============================================================================
@@ -2097,6 +2182,9 @@ void hann_periodic(MutArrayRef<f64> out) noexcept;
 [[nodiscard]] Error pulstran_eval(ArrayRef<f64> t, ArrayRef<f64> d,
                                   Error (*cb)(ArrayRef<f64> shifted, MutArrayRef<f64> pulse, void* ctx),
                                   void* ctx, MutArrayRef<f64> out, Allocator* alloc = nullptr);
+[[nodiscard]] Error pulstran_eval_ext(ArrayRef<f64> t, ArrayRef<f64> delays, ArrayRef<f64> gains,
+                                      Error (*cb)(ArrayRef<f64> shifted, MutArrayRef<f64> pulse, void* ctx),
+                                      void* ctx, MutArrayRef<f64> out, Allocator* alloc = nullptr);
 
 [[nodiscard]] Error grpdelay_fvec(ArrayRef<f64> b, ArrayRef<f64> a, ArrayRef<f64> fvec, f64 fs,
                                   MutArrayRef<f64> gd_out, Allocator* alloc = nullptr);
